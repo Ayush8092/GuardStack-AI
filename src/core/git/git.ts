@@ -277,10 +277,10 @@ export function terminateGitChildren(options: KillOptions = {}): ShutdownSummary
   return summary;
 }
 
-function gitEnv(): NodeJS.ProcessEnv {
+function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) if (!name.startsWith('GIT_')) env[name] = value;
-  return { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C' };
+  return { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C', ...extra };
 }
 
 // `signal` kills the git process when the caller cancels (an MCP client that gave up). A cancelled call throws the signal's
@@ -291,13 +291,14 @@ async function git(
   signal?: AbortSignal,
   maxBuffer = MAX_BUFFER,
   killOptions: KillOptions = {},
+  extraEnv: Record<string, string> = {},
 ): Promise<string> {
   signal?.throwIfAborted();
   try {
     const { stdout } = await tracked(
       run('git', [...SAFE_ARGS, ...args], {
         cwd: root,
-        env: gitEnv(),
+        env: gitEnv(extraEnv),
         timeout: TIMEOUT_MS,
         maxBuffer,
         encoding: 'utf8',
@@ -493,4 +494,112 @@ export async function listTreeAtCommit(root: string, sha: string, signal?: Abort
     if (type === 'blob' && (mode === '100644' || mode === '100755') && isSafeRelative(file)) files.push(file);
   }
   return files;
+}
+
+// ---- Staged (index) access -----------------------------------------------------------------------------------------------------
+//
+// A pre-commit guard must judge what is about to be committed: the index, not the working tree. Everything below reads the index
+// with plumbing commands and NUL-separated output (never human-readable text), and never looks at untracked or unstaged files.
+//
+// GIT_INDEX_FILE is the one GIT_* variable that is passed through (every other one is still removed, see gitEnv). During
+// `git commit -a` and `git commit <paths>` git runs the pre-commit hook against a temporary index file named by that variable; the
+// default .git/index would be the wrong content there. It is only ever read, never written.
+// A relative value is made absolute against this process's working directory (the hook's directory: the top of the work tree) as a
+// defensive measure. Git 2.43 was observed to read the same file from a workspace subdirectory either way, so this guards other versions.
+const indexEnv = (): Record<string, string> => (process.env.GIT_INDEX_FILE ? { GIT_INDEX_FILE: path.resolve(process.env.GIT_INDEX_FILE) } : {});
+
+export const runGit = (root: string, args: string[], signal?: AbortSignal): Promise<string> => git(root, args, signal);
+
+export type IndexEntry = { mode: string; sha: string; path: string };
+
+// Stage-0 entries below `root`, and the paths that are in a merge conflict (stages 1 to 3). Entries that are not regular files
+// (symbolic links, submodules) are returned too; callers decide what to do with them.
+export async function listIndex(root: string, signal?: AbortSignal): Promise<{ entries: IndexEntry[]; unmerged: string[] }> {
+  const raw = await git(root, ['ls-files', '-s', '-z'], signal, 256 * 1024 * 1024, {}, indexEnv());
+  const entries: IndexEntry[] = [];
+  const unmerged = new Set<string>();
+  for (const record of raw.split('\0')) {
+    const tab = record.indexOf('\t');
+    if (tab === -1) continue;
+    const [mode, sha, stage] = record.slice(0, tab).split(' ');
+    const file = record.slice(tab + 1);
+    if (!mode || !sha || !isSafeRelative(file)) continue;
+    if (stage !== '0') unmerged.add(file);
+    else entries.push({ mode, sha, path: file });
+  }
+  return { entries, unmerged: [...unmerged].sort() };
+}
+
+// What is staged, against HEAD (or against nothing in a repository without commits). `git diff --cached` compares the index with
+// the commit, so unstaged edits and untracked files cannot appear; -M pairs renames. A rename is reported with both paths.
+export async function collectStagedChanges(root: string, repo: Extract<RepoState, { ok: true }>, signal?: AbortSignal): Promise<ChangeSet> {
+  const baseSha = repo.head;
+  if (baseSha) await assertNoRepositoryCommands(root, signal);
+  const raw = await git(root, ['diff', '--cached', '--name-status', '-z', '-M', '--relative', '--no-ext-diff', '--no-textconv'], signal, MAX_BUFFER, {}, indexEnv());
+  const changes = parseNameStatus(raw).filter((c) => isSafeRelative(c.path) && (!c.oldPath || isSafeRelative(c.oldPath)));
+  return {
+    baseSha,
+    baseLabel: baseSha ? `HEAD (${baseSha.slice(0, 7)})` : 'no commits yet',
+    changes: changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  };
+}
+
+export type IndexBlob = { ok: true; data: Buffer } | { ok: false; reason: 'too-large' | 'unreadable' };
+
+const BATCH_BYTES = 48 * 1024 * 1024;
+
+// Raw blob contents by object id, exactly as stored (no smudge, no end-of-line conversion, no textconv), through two long-lived
+// `git cat-file` processes instead of one process per file. Sizes are asked for first, so a blob over `maxBytes` is never read.
+export async function readBlobs(root: string, shas: string[], maxBytes: number, signal?: AbortSignal): Promise<Map<string, IndexBlob>> {
+  const result = new Map<string, IndexBlob>();
+  const unique = [...new Set(shas)];
+  if (unique.length === 0) return result;
+  const batch = async (mode: '--batch-check' | '--batch', ids: string[], maxBuffer: number): Promise<Buffer> => {
+    signal?.throwIfAborted();
+    const pending = run('git', [...SAFE_ARGS, 'cat-file', mode], { cwd: root, env: gitEnv(), timeout: TIMEOUT_MS * 3, maxBuffer, encoding: 'buffer' });
+    pending.child.stdin?.on('error', () => undefined);
+    pending.child.stdin?.end(`${ids.join('\n')}\n`);
+    try {
+      return (await tracked(pending, signal)).stdout;
+    } catch (err) {
+      signal?.throwIfAborted();
+      throw err;
+    }
+  };
+
+  const sizes = new Map<string, number>();
+  const checked = (await batch('--batch-check', unique, 64 * 1024 * 1024)).toString('utf8').split('\n');
+  unique.forEach((sha, i) => {
+    const [, type, size] = (checked[i] ?? '').split(' ');
+    if (type !== 'blob') result.set(sha, { ok: false, reason: 'unreadable' });
+    else if (Number(size) > maxBytes) result.set(sha, { ok: false, reason: 'too-large' });
+    else sizes.set(sha, Number(size));
+  });
+
+  const wanted = unique.filter((sha) => sizes.has(sha));
+  for (let i = 0; i < wanted.length; ) {
+    let total = 0;
+    const group: string[] = [];
+    while (i < wanted.length && (group.length === 0 || total + (sizes.get(wanted[i]) ?? 0) <= BATCH_BYTES)) {
+      total += sizes.get(wanted[i]) ?? 0;
+      group.push(wanted[i++]);
+    }
+    const buffer = await batch('--batch', group, total + group.length * 256 + 1024);
+    let at = 0;
+    for (const sha of group) {
+      const eol = buffer.indexOf(0x0a, at);
+      const [, type, size] = eol === -1 ? [] : buffer.toString('utf8', at, eol).split(' ');
+      if (eol === -1 || type !== 'blob' || !Number.isInteger(Number(size))) {
+        result.set(sha, { ok: false, reason: 'unreadable' });
+        if (eol === -1) break;
+        at = eol + 1;
+        continue;
+      }
+      const length = Number(size);
+      result.set(sha, { ok: true, data: Buffer.from(buffer.subarray(eol + 1, eol + 1 + length)) });
+      at = eol + 1 + length + 1;
+    }
+    for (const sha of group) if (!result.has(sha)) result.set(sha, { ok: false, reason: 'unreadable' });
+  }
+  return result;
 }

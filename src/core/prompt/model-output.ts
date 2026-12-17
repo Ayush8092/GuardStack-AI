@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { FileInfo } from '../ast/types.js';
 import { maskSecrets } from '../security/masker.js';
 import { hasHiddenText, scrubRepositoryText } from '../../utils/text.js';
-import { neutralizeTags, promptText } from './untrusted.js';
+import { neutralizeTags, promptLine, promptText } from './untrusted.js';
 
 const text = (max: number) => z.string().min(1).max(max).regex(/^[^\u0000-\u001f\u007f]+$/, 'control characters are not allowed');
 
@@ -157,6 +157,8 @@ export const isEmptyNote = (note: ModelNote): boolean => note.reuse.length + not
 // shared prompt escapes, so nothing in it can add a line, open a tag or hide text, whatever the caller passes in:
 // repository-derived values (symbol, path) under the repository rules, the model's wording under the request rules.
 // Line breaks, which neutralizeTags does not touch, are replaced as well: the schema forbids them, a hand-built note might not.
+// The symbol is written straight after the bullet marker, where a leading `#`, `>`, `-` or `1.` would start a block inside the list item, so it
+// goes through promptLine (text that begins a line). The path follows ` in `, mid-line, where no marker starts anything: promptText is right.
 const commentary = (value: string): string => neutralizeTags(value).replace(/[\u0000-\u001f\u2028\u2029]/g, '\ufffd');
 
 export function renderNote(note: ModelNote): string {
@@ -164,7 +166,7 @@ export function renderNote(note: ModelNote): string {
   if (note.reuse.length > 0) {
     lines.push('Verified references (each file and symbol exists in the index):');
     for (const r of note.reuse) {
-      lines.push(`- ${promptText(r.symbol)} in ${promptText(r.file)}:${r.line}${r.exported ? '' : ' (not exported)'}. Model's reason: ${commentary(r.why)}`);
+      lines.push(`- ${promptLine(r.symbol)} in ${promptText(r.file)}:${r.line}${r.exported ? '' : ' (not exported)'}. Model's reason: ${commentary(r.why)}`);
     }
   }
   if (note.assumptions.length + note.questions.length > 0) {

@@ -4,11 +4,13 @@ import { languageOf, type Project } from '../ast/indexer.js';
 import { loadLanguages, parseFile } from '../ast/parser.js';
 import type { FileInfo } from '../ast/types.js';
 import { createPacer } from '../../utils/pace.js';
-import { collectChanges, detectRepo, readBlob, type Change } from '../git/git.js';
+import { collectChanges, collectStagedChanges, detectRepo, readBlob, type Change } from '../git/git.js';
 import { compareText } from '../../utils/text.js';
 import { TSCONFIG_NAME } from '../ast/tsconfig.js';
 import { configFileName, effectiveLimit } from '../../utils/config.js';
 import { reconstructBaseline, type BaselineRules } from './baseline.js';
+import { compareMaturity, runMaturity, summarize, type MaturitySummary } from '../maturity/assess.js';
+import { viewOfProject, type WorkspaceView } from '../maturity/resolve.js';
 import { assessPolicy, excludedFiles, loweredSeverities, type ConfigDowngrade } from './policy.js';
 
 export type { ConfigDowngrade } from './policy.js';
@@ -28,6 +30,8 @@ export type ValidationCoverage = {
 
 export type Validation = {
   scope: 'changes' | 'workspace';
+  // The commit the changes were compared against (null: no commits yet). Set for scope 'changes'.
+  baseSha?: string | null;
   // Set when the tool could not isolate changes and fell back to the whole workspace.
   fallback?: string;
   baseLabel?: string;
@@ -46,6 +50,11 @@ export type Validation = {
   partialReasons: string[];
   coverage?: ValidationCoverage;
   baselineNotes: string[];
+  // Limits that cut the duplicate search short in the analysis of the changed tree (for example a long function that repeated-logic only
+  // partly read). They do not make the validation partial, but a clean result must not be read as complete coverage of them.
+  analysisLimits?: string[];
+  // Present when the maturity analysis ran: the profile that governed this check.
+  maturity?: MaturitySummary;
 };
 
 export const MAX_CHANGED_FILES = 400;
@@ -59,6 +68,10 @@ function countMap(findings: Finding[]): Map<string, Finding> {
   return new Map(findings.map((f) => [f.key, f]));
 }
 
+// A repeated-logic finding is reported at its first location by path, but it is as much the change's as the second one: it counts as
+// being in a changed file when any block it names is in one.
+const touchesChange = (f: Finding, changedFiles: Set<string>): boolean => changedFiles.has(f.file) || (f.duplicate?.detection === 'repeated' && f.duplicate.locations.some((l) => changedFiles.has(l.file)));
+
 // Identity is the finding key, so line shifts caused by edits do not make old findings look new.
 export function diffFindings(before: Finding[], after: Finding[], changedFiles: Set<string>): { introduced: Introduced[]; fixed: Finding[]; existing: Finding[] } {
   const was = countMap(before);
@@ -69,10 +82,10 @@ export function diffFindings(before: Finding[], after: Finding[], changedFiles: 
   for (const finding of after) {
     const previous = was.get(finding.key);
     if (!previous) {
-      introduced.push({ ...finding, inChangedFile: changedFiles.has(finding.file) });
+      introduced.push({ ...finding, inChangedFile: touchesChange(finding, changedFiles) });
     } else if (finding.count > previous.count) {
       const added = finding.count - previous.count;
-      introduced.push({ ...finding, count: added, message: `${added} new (${previous.count} before): ${finding.message}`, inChangedFile: changedFiles.has(finding.file) });
+      introduced.push({ ...finding, count: added, message: `${added} new (${previous.count} before): ${finding.message}`, inChangedFile: touchesChange(finding, changedFiles) });
     } else {
       existing.push(finding);
     }
@@ -102,7 +115,7 @@ const basePathOf = (change: Change): string => (change.status === 'renamed' && c
 // Rebuilds the project as it was at `sha`: the files tracked then, parsed from their content then, resolved with
 // the tsconfig, ignore rules and path aliases that existed then. A renamed file comes back at its ORIGINAL path, so
 // every import that pointed at it in the base still resolves, and its findings are matched to the new path by identity.
-async function buildBaseline(ctx: Ctx, project: Project, evaluated: Change[], overflow: Change[], sha: string, limit: number, signal?: AbortSignal): Promise<Baseline> {
+async function buildBaseline(ctx: Ctx, project: Project, evaluated: Change[], overflow: Change[], sha: string, limit: number, signal?: AbortSignal, gitRoot: string = ctx.root, external?: ReadonlyMap<string, string | null>): Promise<Baseline> {
   const pacer = createPacer({ signal });
   const maxBytes = effectiveLimit(ctx.config, 'maxFileKb') * 1024;
   const current = new Map(project.files.map((f) => [f.path, f]));
@@ -112,7 +125,7 @@ async function buildBaseline(ctx: Ctx, project: Project, evaluated: Change[], ov
   const renames = new Map<string, string>();
   let reads = 0;
 
-  const rules = await reconstructBaseline(ctx, sha, project, signal);
+  const rules = await reconstructBaseline(ctx, sha, project, signal, gitRoot, external);
   if (rules) notes.push(...rules.notes);
   else notes.push('The file list and configuration at the base commit could not be read; they were approximated from the working tree.');
 
@@ -122,7 +135,7 @@ async function buildBaseline(ctx: Ctx, project: Project, evaluated: Change[], ov
     // Cancellation and the event loop: one file per tick, so a long baseline neither ignores a cancel nor blocks other requests.
     await pacer.tick();
     reads++;
-    const blob = await readBlob(ctx.root, sha, rel, maxBytes, signal);
+    const blob = await readBlob(gitRoot, sha, rel, maxBytes, signal);
     if (!blob.ok) {
       skipped.push({ path: rel, reason: blob.reason === 'too-large' ? 'baseline-too-large' : 'baseline-unreadable' });
       return;
@@ -186,7 +199,20 @@ async function buildBaseline(ctx: Ctx, project: Project, evaluated: Change[], ov
   };
 }
 
-export type ValidateOptions = { base?: string; maxChangedFiles?: number; signal?: AbortSignal };
+// `staged` compares the index with HEAD instead of the working tree with a base. It is used with `gitRoot`, the real repository, because
+// ctx.root is then a snapshot of the index (see staged.ts) and not a git working tree.
+export type ValidateOptions = {
+  base?: string;
+  maxChangedFiles?: number;
+  signal?: AbortSignal;
+  staged?: boolean;
+  gitRoot?: string;
+  // Staged analysis only: the installed configuration files (reached through node_modules) the staged side read, by snapshot-relative path.
+  externalConfig?: ReadonlyMap<string, string | null>;
+  // Also apply the workspace maturity profile (profile-specific rules and architectural drift). Off by default so the library
+  // function keeps its historical result; the CLI and the MCP tools turn it on.
+  maturity?: boolean;
+};
 
 export async function validateChanges(ctx: Ctx, project: Project, current: Analysis, options: ValidateOptions = {}): Promise<Validation> {
   const limit = options.maxChangedFiles ?? MAX_CHANGED_FILES;
@@ -194,16 +220,30 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
     if (project.complete) return [];
     const unavailable = project.configProblems.map((p) => `Configuration unavailable in the working tree: ${p}.`);
     const reasons = [...unavailable];
-    if (project.stopped) reasons.push('A resource limit stopped the scan, so the working tree was only partly indexed.');
+    if (project.stopped) reasons.push(`A resource limit stopped the scan (${project.stopped}), so the working tree was only partly indexed${project.unindexed > 0 ? ` (${project.unindexed} eligible file(s) were not processed)` : ''}; raise the matching limit in .guardianrc (maxDiscoveryEntries, maxDiscoveryMemoryMb, maxDiscoveryMs or maxIndexMs) or run again to continue from the cache.`);
+    if (project.truncated) reasons.push(`Only the first ${project.files.length} of ${project.eligible} eligible files (sorted by path) were indexed; raise maxFiles in .guardianrc.`);
+    if (project.skipped.length > 0) {
+      const sample = project.skipped.slice(0, 3).map((s) => `${s.path} (${s.reason})`).join(', ');
+      reasons.push(`${project.skipped.length} file(s) were skipped and not analysed: ${sample}${project.skipped.length > 3 ? ', ...' : ''}; raise maxFileKb or fix the file's readability.`);
+    }
     if (project.parseIssues.length > 0) reasons.push(`${project.parseIssues.length} file(s) in the working tree have syntax errors, so their extraction may be incomplete.`);
     return reasons.length > 0 ? reasons : ['The working tree was only partly indexed (see the coverage notes).'];
+  };
+
+  const currentView = viewOfProject(project, current);
+  // Without a base commit the workspace itself is classified; its findings are all reported as present.
+  const solo = (): { findings: Finding[]; summary?: MaturitySummary } => {
+    if (!options.maturity) return { findings: current.findings };
+    const run = runMaturity(currentView, ctx.config);
+    return { findings: run.analysis.findings, summary: { profile: run.active.profile, mode: run.active.mode, confidence: run.active.assessment.confidence, afterProfile: run.active.profile, note: run.active.mode === 'override' ? 'set in .guardianrc' : 'detected automatically' } };
   };
 
   const whole = (fallback: string): Validation => ({
     scope: 'workspace',
     fallback,
     changes: [],
-    introduced: current.findings.map((f) => ({ ...f, inChangedFile: false })),
+    introduced: solo().findings.map((f) => ({ ...f, inChangedFile: false })),
+    ...(options.maturity ? { maturity: solo().summary } : {}),
     fixed: [],
     existing: [],
     configDowngrades: [],
@@ -211,12 +251,14 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
     partial: !project.complete,
     partialReasons: indexReasons(),
     baselineNotes: [],
+    ...(current.limits.length > 0 ? { analysisLimits: current.limits } : {}),
   });
 
-  const repo = await detectRepo(ctx.root, options.signal);
+  const gitRoot = options.gitRoot ?? ctx.root;
+  const repo = await detectRepo(gitRoot, options.signal);
   if (!repo.ok) return whole(`${FALLBACKS[repo.reason]}, so existing findings cannot be told apart from new ones`);
 
-  const set = await collectChanges(ctx.root, repo, options.base, options.signal);
+  const set = options.staged ? await collectStagedChanges(gitRoot, repo, options.signal) : await collectChanges(gitRoot, repo, options.base, options.signal);
   const relevant = set.changes.filter((c) => languageOf(c.path) || (c.oldPath && languageOf(c.oldPath)));
   const evaluated = relevant.slice(0, limit);
   const overflow = relevant.slice(limit);
@@ -232,11 +274,12 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
   const configTouched = set.changes.filter((c) => isConfigFile(c.path) || (c.oldPath !== undefined && isConfigFile(c.oldPath)));
 
   if (evaluated.length === 0 && configTouched.length === 0) {
-    return { scope: 'changes', baseLabel: set.baseLabel, changes: [], introduced: [], fixed: [], existing: current.findings, configDowngrades: [], suppressedByPolicy: [], partial: !project.complete, partialReasons: indexReasons(), coverage: coverage([]), baselineNotes: [] };
+    const quiet = solo();
+    return { scope: 'changes', baseSha: set.baseSha, baseLabel: set.baseLabel, changes: [], introduced: [], fixed: [], existing: quiet.findings, configDowngrades: [], suppressedByPolicy: [], partial: !project.complete, partialReasons: indexReasons(), coverage: coverage([]), baselineNotes: [], ...(current.limits.length > 0 ? { analysisLimits: current.limits } : {}), ...(quiet.summary ? { maturity: quiet.summary } : {}) };
   }
 
   const base: Baseline = set.baseSha
-    ? await buildBaseline(ctx, project, evaluated, overflow, set.baseSha, limit, options.signal)
+    ? await buildBaseline(ctx, project, evaluated, overflow, set.baseSha, limit, options.signal, gitRoot, options.externalConfig)
     : { files: [], known: [], skipped: [], rules: null, identify: (p) => p, notes: [] };
 
   const before = analyze(base.files, {
@@ -250,8 +293,32 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
     config: base.rules?.config ?? ctx.config,
   });
 
-  const diff = diffFindings(before.findings, current.findings, changedFiles);
-  const { introduced, existing } = diff;
+  // Maturity: the profile and settings of the base commit judge both sides, so the comparison is like for like.
+  let beforeFindings = before.findings;
+  let currentFindings = current.findings;
+  let drift: Finding[] = [];
+  let maturity: MaturitySummary | undefined;
+  let loweredMaturity: string | undefined;
+  if (options.maturity) {
+    const baseView: WorkspaceView = {
+      files: base.files,
+      analysis: before,
+      packages: base.rules?.packages ?? project.packages,
+      tsconfigs: base.rules?.tsconfigs ?? project.tsconfigs,
+      markers: base.rules?.markers ?? project.markers ?? [],
+      index: { eligible: base.known.length, complete: project.complete && base.skipped.length === 0, parseIssues: base.files.filter((f) => f.parse).length, foreignExtensions: base.rules?.foreignExtensions ?? project.foreignExtensions },
+    };
+    const compared = compareMaturity({ before: baseView, after: currentView, baseConfig: base.rules?.config ?? ctx.config, config: ctx.config, identify: base.identify });
+    beforeFindings = compared.beforeFindings;
+    currentFindings = compared.afterFindings;
+    drift = compared.drift;
+    maturity = summarize(compared);
+    loweredMaturity = compared.lowered;
+  }
+
+  const diff = diffFindings(beforeFindings, currentFindings, changedFiles);
+  const { existing } = diff;
+  const introduced: Introduced[] = [...diff.introduced, ...drift.map((f) => ({ ...f, inChangedFile: changedFiles.has(f.file) }))];
 
   // The base configuration is only known when it could be rebuilt; without it nothing can be said about a downgrade, and the
   // result is already marked partial below.
@@ -263,10 +330,11 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
         // A stopped scan has not seen every path, so an unseen file would look excluded.
         excluded: project.stopped ? undefined : excludedFiles(baseRules.paths, project.knownPaths, set.changes),
         fixed: diff.fixed,
-        lowered: loweredSeverities(before.findings, current.findings),
+        lowered: loweredSeverities(beforeFindings, currentFindings),
       })
     : { downgrades: [], suppressed: [], fixed: diff.fixed };
   const fixed = policy.fixed;
+  if (loweredMaturity) policy.downgrades.push({ kind: 'maturity-lowered', detail: loweredMaturity });
 
   const reasons = indexReasons();
   if (overflow.length > 0) reasons.push(`${relevant.length} source files changed but only the first ${limit} were compared; the other ${overflow.length} were not restored from the base commit.`);
@@ -277,6 +345,7 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
 
   return {
     scope: 'changes',
+    baseSha: set.baseSha,
     baseLabel: set.baseLabel,
     changes: evaluated,
     introduced,
@@ -288,6 +357,8 @@ export async function validateChanges(ctx: Ctx, project: Project, current: Analy
     partialReasons: reasons,
     coverage: coverage(base.skipped),
     baselineNotes: base.notes,
+    ...(current.limits.length > 0 ? { analysisLimits: current.limits } : {}),
+    ...(maturity ? { maturity } : {}),
   };
 }
 

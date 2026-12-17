@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { degradedCleanups, detectRepo, killProcessTree, terminateGitChildren } from '../src/core/git/git.js';
 import { cleanup, workspace } from './helpers.js';
@@ -15,6 +16,7 @@ import { cleanup, workspace } from './helpers.js';
 after(cleanup);
 
 const windows = process.platform === 'win32' ? false : 'the process tree behaviour under test is specific to Windows';
+const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 const scratch: string[] = [];
 after(() => scratch.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
 
@@ -48,6 +50,9 @@ function launcherGit(): { dir: string; pids: () => { child: number; grandchild: 
       // The same preload serves the fake taskkill.exe of the failure tests: it fails at once (FAKE_TASKKILL_MODE=fail) or blocks, as a
       // hung taskkill would. It must not start the grandchild: it is not git.
       "if (process.argv[1]?.toLowerCase() === '/pid') { if (process.env.FAKE_TASKKILL_MODE === 'fail') process.exit(1); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(1); }",
+      // The preload is also inherited by a real server started with this environment (and by whatever that starts); only the fake
+      // git.exe takes part in the fixture.
+      "if (!/[\\\\/]git\\.exe$/i.test(process.execPath)) return;",
       "const { spawn } = require('node:child_process');",
       "const fs = require('node:fs');",
       `const pidFile = ${JSON.stringify(pidFile)};`,
@@ -281,5 +286,55 @@ test('pid/exit race: a process that has already ended is not targeted by taskkil
     assert.ok(alive(other.pid), 'taskkill was not pointed at a pid that may have been reused');
   } finally {
     other.stop();
+  }
+});
+
+// ---- The client closing its end of the pipe ----------------------------------------------------------------------------------------
+
+// The same shape as shutdownLeavesNoGit() in process-safety.test.ts, on Windows: the real server is left waiting on a git that
+// starts a descendant and blocks; closing the client's stdin must stop the server and end that whole tree.
+test('the client closing the pipe stops the server and the git process tree it was waiting on', { skip: windows }, async () => {
+  const fake = launcherGit();
+  const root = workspace({ 'a.ts': 'export const a = 1;\n' });
+  // Windows environment names are case-insensitive; reuse the existing PATH key rather than adding a second one.
+  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  const server = spawn(process.execPath, ['--import', 'tsx', path.join(projectRoot, 'src/cli/index.ts'), '--root', root, 'serve'], {
+    cwd: projectRoot,
+    env: { ...process.env, NODE_OPTIONS: fake.env.NODE_OPTIONS, [pathKey]: `${fake.dir}${path.delimiter}${process.env[pathKey]}` },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const exited = new Promise<number | null>((resolve) => server.on('exit', (code) => resolve(code)));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const send = (message: object): void => void server.stdin?.write(`${JSON.stringify(message)}\n`);
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+    await new Promise((resolve) => server.stdout?.once('data', resolve));
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'validate_rules', arguments: {} } });
+    await until(() => fake.pids() !== null, 'the server to start git');
+    const { child, grandchild } = fake.pids()!;
+    assert.ok(alive(child) && alive(grandchild), 'the fake git launcher and its descendant are running before the pipe is closed');
+
+    server.stdin?.end();
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), 10_000);
+    });
+    assert.notEqual(await Promise.race([exited, timeout]), 'timeout', 'the server exits');
+    await until(() => !alive(child), 'the git launcher to end', 10_000);
+    await until(() => !alive(grandchild), 'the process git started to end', 10_000);
+  } finally {
+    clearTimeout(timer);
+    // Never leave a process behind, whether the assertions passed or not: the server's own tree, then the fixture's pids.
+    await killProcessTree(server).catch(() => undefined);
+    server.kill();
+    const left = fake.pids();
+    for (const pid of left ? [left.child, left.grandchild] : []) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    }
   }
 });

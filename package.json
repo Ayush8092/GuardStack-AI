@@ -24,6 +24,7 @@
     "verify:dist": "node scripts/dist-integrity.mjs verify",
     "prepack": "node scripts/dist-integrity.mjs verify",
     "test": "node --import tsx --test \"test/*.test.ts\"",
+    "test:by-file": "node scripts/test-by-file.mjs",
     "doctor": "node bin/cli.js doctor",
     "prepublishOnly": "npm run typecheck && npm test && npm run build && node scripts/pack-smoke.mjs",
     "bench": "tsx bench/run.ts",

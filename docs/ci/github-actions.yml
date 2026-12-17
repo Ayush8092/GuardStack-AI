@@ -1,0 +1,23 @@
+# Pull-request validation with GuardStack AI. No hook is installed and no paid service is used.
+# The policy is the "guard" section of .guardianrc at the merge base, the same one the local pre-commit hook uses.
+name: guardian
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the comparison needs the merge base with the target branch
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Guard the pull request
+        run: npx --yes --package code-guardian-ai guardian guard --base "origin/${{ github.base_ref }}"
+        env:
+          GUARDIAN_LLM: "off" # keep the analysis local; nothing is sent anywhere

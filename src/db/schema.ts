@@ -1,6 +1,21 @@
 // `hash` (sha256 of the file bytes) is the only validity check; size and mtime are recorded for diagnostics.
 // Bump when the shape of the extracted file info changes; the file cache is rebuilt on mismatch.
-export const CACHE_VERSION = 7;
+// 8: symbols carry duplicate-detection facts (params, calls, free names, similarity sketch, forwarding shape, class members).
+// 9: symbols also keep the doc-comment sentences that state a safety or business rule (`notes`).
+// 10: functions also keep hashes of runs of statements (`windows`), used by the repeated-logic rule.
+// 11: those hashes rename every name the function declares (parameters and variables declared before the run), not only names declared
+//     inside the run, and Python member and keyword-argument names are no longer renamed. Version 10 windows would not meet version 11
+//     windows, so a cache written by version 10 is rebuilt instead of silently missing matches.
+// 12: imports record which local name each imported name was bound to (`bindings`), and a forwarding shape may call `namespace.fn`, so
+//     redundant wrappers can be resolved through aliases, default and namespace imports and barrel files.
+// 13: file results carry per-function cyclomatic complexity (`complexity`), measured once at parse time. A version 12 result has none, and
+//     because a cached result is reused for as long as the file's bytes are unchanged, it would never get one: the cache is rebuilt.
+// 14: a function's `bodyHash` (exact-duplicate text) now ignores comments, found in the syntax tree so that strings, templates and regular
+//     expressions are untouched (directive comments such as `@ts-ignore` and `# type: ignore` are kept), and a forwarding shape records
+//     `discards` for a bare statement call; optional calls (`load?.(p)`) are no longer recorded as forwards. A cached version 13 result holds
+//     hashes of the old text and would never meet a version 14 hash, and it is reused for as long as the file's bytes are unchanged:
+//     the cache is rebuilt.
+export const CACHE_VERSION = 14;
 
 // The cache is read from .guardian/cache.db, which a repository can ship, so every dimension of it is bounded before any
 // expensive work (signature checks, JSON parsing) is done on it. The numbers sit above what a real run produces: rows are

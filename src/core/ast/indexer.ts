@@ -13,6 +13,7 @@ import { isSensitivePath, readInside, readOptionalInside } from '../security/san
 import { createPacer } from '../../utils/pace.js';
 import { FOREIGN_SOURCE, GENERATED, languageOf, walk, type DiscoveryStop } from './discovery.js';
 import { describeHealth, type ParseHealth } from './health.js';
+import { listMarkerPaths, markersOf } from '../maturity/markers.js';
 import { loadLanguages, parseFile } from './parser.js';
 import { loadPackages, pythonConfigProblems, type PackageInfo } from './packages.js';
 import { TSCONFIG_NAME, diskReader, loadTsConfigs, type TsConfigInfo } from './tsconfig.js';
@@ -49,6 +50,9 @@ export type Project = {
   unindexed: number;
   // True only when every eligible file was read and parsed and every manifest and tsconfig loaded. Absence-based findings are low confidence otherwise.
   complete: boolean;
+  // Names (never contents) of repository-level tooling files found at the top level, in .github/workflows and in docs/: ci, lint, lockfile and
+  // so on. Only the workspace maturity classifier reads them.
+  markers: string[];
 };
 
 const DEFAULT_IGNORES = [
@@ -339,5 +343,6 @@ export async function indexProject(ctx: Ctx, options: IndexOptions = {}): Promis
     stopped,
     unindexed,
     complete,
+    markers: markersOf(listMarkerPaths(ctx.root)),
   };
 }

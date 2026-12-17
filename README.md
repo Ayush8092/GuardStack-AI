@@ -26,6 +26,10 @@ GuardStack AI gives an assistant access to structured information about the code
 | Prompt optimization | Add relevant project context and reuse constraints to a coding request |
 | Change validation | Identify newly introduced code-quality findings |
 | Local analysis | Parse and analyze supported source files without sending their contents to an external model |
+| Pre-commit diff guard | Apply a blocking policy to staged changes (`guardian guard`, `guardian hook install`) |
+| Architecture graph | Export dependency and topology data as versioned JSON, or a local HTML report (`guardian graph`) |
+| Repository maturity profiles | Bootstrap, Growth or Established profile that tunes how findings are weighted (`guardian maturity`) |
+| Client integrations | Optional setup of supported AI coding clients (`guardian integrations`); see the compatibility notes below |
 
 GuardStack AI supports TypeScript, JavaScript, and Python analysis.
 
@@ -41,7 +45,7 @@ The CLI can be used independently of an MCP client.
 
 ## Installation
 
-After the package is published to npm:
+After the package is published to npm (this documentation snapshot has **not** been published; to run it from source, see [Development](#development)):
 
 ```bash
 npm install -g code-guardian-ai
@@ -157,6 +161,15 @@ Add the generated `mcpServers` entry to the MCP configuration used by your clien
 
 Restart or reload the client after changing its MCP configuration.
 
+### Automatic client integration (Milestone 6)
+
+`guardian integrations setup <client>` wires GuardStack into a client using only its documented mechanisms. Claude Code and Codex get context added to
+every prompt through their `UserPromptSubmit` hooks; Cursor gets a fixed session-start reminder (it has no documented per-prompt injection); GitHub
+Copilot gets MCP tools and optional instructions, which the assistant uses only when it chooses to; ChatGPT web cannot reach a local server and is
+not supported. `setup` shows exactly what will change and asks first; `remove` undoes only what it added. See [docs/integrations.md](docs/integrations.md)
+for the capability matrix, privacy rules and commands, and [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md) for what was and was not tested.
+**Compatibility status:** the adapters are implemented against each client's documented mechanisms and are covered by automated tests that do not run the real clients. GuardStack AI has **not** been independently tested inside Claude Code, Codex, Cursor or GitHub Copilot, so treat client behaviour as unverified until you have checked it yourself (the owner procedure is in [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md)). The end-to-end verification of the whole product (test results, performance, security audit, platform status) is in [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md).
+
 ### Add project instructions
 
 MCP tools are called at the assistant's discretion. To make their intended use clearer, add the instruction printed by `guardian init` to your project's `CLAUDE.md` or `.cursorrules` file.
@@ -183,9 +196,16 @@ Run `guardian --help` or `guardian <command> --help` for command-specific option
 | `guardian scan` | Analyze the workspace |
 | `guardian scan --json` | Print the scan report as JSON |
 | `guardian scan --explain` | Include evidence and recommended actions |
-| `guardian check` | Validate changes against a Git base revision |
+| `guardian check` | Validate changes against a Git base revision (`--staged`: the Git index) |
+| `guardian guard` | Apply the blocking policy to staged changes or a pull request (exit 1 blocks) |
+| `guardian hook install\|status\|uninstall` | Manage the Git pre-commit hook |
+| `guardian maturity [show\|set <profile>\|auto]` | Show or override the repository maturity profile (bootstrap, growth, established) |
+| `guardian integrations <subcommand>` | `list`, `status`, `setup <client>`, `remove <client>`, `enable`, `disable`, `mode`, `configure`, `context`, `config`, `log` for supported AI coding clients |
 | `guardian find <query>` | Search locally for reusable code |
 | `guardian optimize [prompt]` | Add relevant codebase context to a coding request |
+| `guardian graph export` | Write the architecture graph as versioned JSON (`-o <file>`, filters; see [docs/architecture-graph.md](docs/architecture-graph.md)) |
+| `guardian graph report` | Write a self-contained local HTML architecture report (topology, no-importer leads, complexity and duplicate heatmaps) |
+| `guardian graph schema\|validate <file>` | Print the graph JSON Schema, or check a graph file against it |
 
 ### Workspace selection
 
@@ -230,7 +250,7 @@ If no prompt is supplied, `guardian optimize` reads the request from standard in
 
 ## MCP tools
 
-The MCP server exposes four tools.
+The MCP server exposes four tools. `find_reusable_code`, `get_codebase_context` and `optimize_prompt` also return structured output (`outputSchema`, `schemaVersion` 1) next to the text. All token figures are estimates, never tokenizer counts or provider usage.
 
 ### `find_reusable_code`
 
@@ -242,6 +262,8 @@ Inputs:
 - `limit`: optional result limit, defaulting to 8.
 
 The search is local and does not call an LLM. If no useful match is found, the tool reports that rather than inventing an implementation.
+
+Each candidate lists why it matched (including how many other files already use it), safety rules from its doc comment, the types it needs, and who calls it. Ambiguous matches and identifiers named in the request that do not exist in the index are reported as such.
 
 ### `get_codebase_context`
 
@@ -255,6 +277,8 @@ It can accept:
 
 The result prioritizes relevant files and symbols, and reports truncation, omitted files, dropped exports, token usage, and indexing notes.
 
+With a query, the best matches come first with the reason each was selected, followed by the types and helpers they depend on and a few callers. Identical code is listed once and the other locations are named; exports of unrelated files are shown as names only. Safety and business rules written in doc comments are never removed. Compression changes only the text prepared for the assistant; source files are never modified. See [docs/context-intelligence.md](docs/context-intelligence.md).
+
 It is a structural context summary, not a full dump of source files.
 
 ### `optimize_prompt`
@@ -267,6 +291,7 @@ It can provide:
 - Constraints against unnecessary duplication and code bloat.
 - Acceptance criteria identified in the request.
 - Relevant project structure.
+- Existing types and contracts, the files likely to need changes, dependencies already in use, observed conventions, architectural constraints, rules from code comments, implementation requirements and testing guidance, all taken from the index (nothing is invented; a name the index lacks is reported as not found).
 
 The original request is retained. Depending on the active privacy policy, an optional external LLM may be used to clarify the request.
 
@@ -295,7 +320,7 @@ Indexing, parsing, retrieval, caching, and static analysis do not require an ext
 
 ### Local mode
 
-Local mode is the default. When the optional LLM step is disabled, GuardStack AI does not send project data to Gemini or Groq.
+Local mode is the default, and the $0 path: no API key or account is needed, and no network access is needed at run time, for indexing, search, validation or the graph. When the optional LLM step is disabled, GuardStack AI does not send project data to Gemini or Groq. Using an external LLM is optional and always requires explicit opt-in (the conditions below).
 
 ### Optional external LLM mode
 
@@ -354,6 +379,13 @@ A configuration can look like this:
     "tools/seed.ts",
     "src/plugins/**"
   ],
+  "nearDuplicateThreshold": 0.82,
+  "guard": {
+    "block": { "severity": "high", "confidence": "medium" },
+    "warn": { "severity": "medium", "confidence": "medium" },
+    "partial": "block",
+    "configWeakening": "block"
+  },
   "rules": {
     "similar-structure": "low",
     "unused-import": "off"
@@ -661,12 +693,16 @@ Important limitations include:
 - Syntax errors and damaged source files can reduce parsing confidence.
 - Results depend on the selected workspace, configuration, entry points, ignore rules, and resource budgets.
 
+- Thresholds (near-duplicate 0.82, short-function floors, maturity score bands) are reviewed defaults that were not calibrated on real repositories; see "Threshold review" in [docs/ACCURACY.md](docs/ACCURACY.md).
+- Workspace maturity is a heuristic: a single top-level Python package reads as one module, layer-like folder names and root tooling files add some score without imports, a stale `maturity.profile` override stays in force with a warning, and a partial index lowers confidence. See [docs/maturity.md](docs/maturity.md).
+- Known false positive: two short structurally identical functions that differ only by a literal can be reported by `similar-structure`.
+
 Source-level analysis currently focuses on TypeScript, JavaScript, and Python. Other file types do not receive equivalent source-level analysis.
 ---
 
 ## Evaluation and measured behaviour
 
-GuardStack AI has been tested against real repositories, controlled seeded defects, and independent analysis tools.
+GuardStack AI was tested against real repositories, controlled seeded defects, and independent analysis tools in earlier releases. **Those results (this section's repository checks, seeded-defect count and benchmark tables) were recorded then and were not reproduced for the current milestone work**: the real-repository harness needs network access and the final verification run could not be executed (see [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md)). Detector accuracy on labelled fixtures, its limits and the threshold review are in [docs/ACCURACY.md](docs/ACCURACY.md).
 
 These results describe specific test sets and environments. They are not a universal accuracy guarantee.
 
@@ -709,20 +745,59 @@ Values are medians across three runs. RSS includes the process baseline.
 | Next Learn | 0.25 s | 0.02 s | 0.02 s | 9 ms | 0.26 s | 151 MB |
 | Requests | 0.31 s | 0.01 s | 0.01 s | 3 ms | 0.28 s | 152 MB |
 
+Additional measurements for this release (`node --import tsx bench/run.ts --files 2000 --runs 3`, Linux x64, 1-vCPU Xeon 2.30 GHz, Node.js 22.23, synthetic 2,000-file repository, median of three runs; not comparable with the table above, which was taken in another session):
+
+| Measurement | Result |
+|---|---:|
+| Cold index | 849 ms (800 to 1521); a later run on a 2.10 GHz vCPU: 1,522 ms (1,306 to 2,239) |
+| Warm index | 174 ms (106 to 178) |
+| Incremental index, 25 changed files | 158 ms (108 to 166) |
+| Analysis including all duplicate rules | 100 ms (86 to 117) |
+| Retrieval per query | 28 ms |
+| `find_reusable_code` per query, first pass / repeated | 33.6 ms / 20.8 ms |
+| Peak RSS | 201 MB |
+
+Cold-index time varies most between runs and machines (nearly 2x between the two runs above, on a single shared vCPU), so read it as a range, not a single figure. The same later run measured warm index 173 ms, analysis 128 ms, retrieval 34 ms per query and peak RSS 226 MB, within about 25% of the table. The command above reproduces these on your own machine.
+
+Large-file and dependency-heavy retrieval are covered by correctness tests (`test/context-intelligence*.test.ts`), not by a timed benchmark.
+
 These measurements describe the tested environment and repositories. Actual results depend on hardware, project size, file types, and configuration.
 
 ### Platform testing
 
-CI runs test, type-checking, build, and packaging checks across:
+The repository's CI workflow (`.github/workflows/ci.yml`) is configured to run test, type-checking, build, and packaging checks as a six-job matrix:
 
-- Ubuntu
-- macOS
-- Windows
+- Ubuntu, macOS and Windows
 - Node.js 22 and 24
 
-The Windows CI jobs also include platform-specific process-tree termination and ACL-related checks.
+The Windows CI jobs also include a gate (`scripts/assert-windows-evidence.mjs`, run by the "Windows evidence" step of `.github/workflows/ci.yml`) that requires **46** named tests to run (not skip) and pass, each exactly once: 18 process-tree termination and Windows ACL tests, 2 lock-owner link tests, 20 link, junction, removal-race and NTFS-tunneling tests, 3 ACL and reparse-point tests, 1 positive ACL test (a private key directory beside the workspace is accepted and the key is written there) 1 SQLite cache ACL fallback test (a `.guardian` denied by an ACL gives an in-memory cache, creates no cache files, and works again once the ACL is restored) and 1 ACL inheritance test (`test/windows-acl-inheritance.test.ts`: the `D:` to `D:AI` change made by a restrict-and-restore leaves the ACLs of existing and new children, and the propagation of a later change on the parent, the same as in an untouched sibling tree). A skipped, missing, failed or duplicated test fails the gate.
 
-CI coverage is not exhaustive end-to-end testing on every machine or project configuration.
+**Where that gate stood (2026-12-13 and 2026-12-14; historical, superseded by the 2026-12-16 paragraph below).** *Owner-reported* (local Windows x64, Node.js v24.16.0; not CI, not run by the agent that prepared this snapshot; the output is not stored in this repository): the earlier **44-test** gate passed on Windows. The gate then required **45** tests; the added one was the SQLite cache ACL fallback test. Its earlier version (restored ACE list compared only) passed 1/1 on Windows, but the stricter version (deny entries, control flags, comparison with an untouched sibling, creating, reading and deleting a file, inheritance of a new `cache.db`) **has not been verified on Windows**. Therefore **the 45-test gate has not been verified on Windows**, and **no GitHub Actions run of this exact snapshot has been observed**. These results do not establish release readiness. *Correction pass of 2026-12-14 (focused Linux tests only; the full suite, build and Windows runs are still outstanding):* the ACL fallback test now marks its restore complete only after reading and verifying the restored DACL, and compares the protection of the child `cache.db`; the earlier statement that the `D:` to `D:AI` change is harmless is withdrawn (it is unproven for propagation until the new Windows-only `test/windows-acl-inheritance.test.ts`, which was not yet part of the gate then, passes on Windows); and the content check before a verified delete now re-examines the descriptor and reads twice, which narrows but does not close the window of a concurrent write (it is not an atomic delete). Details: `CHANGELOG.md`, `docs/QUALITY-AND-VERIFICATION.md`.
+
+**Where that gate stands (2026-12-16).** The gate now requires **46** tests: `test/windows-acl-inheritance.test.ts` is part of it and of the "Windows evidence" step of `.github/workflows/ci.yml`. **Nothing in the 46-test gate has been run on Windows by the agent that prepared this snapshot**, and the ACL inheritance test has never been run on Windows by anyone (it is new); on Linux it is skipped, which fails the gate by design. The release gate (`scripts/assert-ci-success.mjs`) now also re-reads a single-page list, fingerprints `head_sha`, `path` and `event` of each run, and refuses a malformed Windows `steps` list or entry. It has been exercised only against mocked API responses, **not against the real GitHub API**, and **no GitHub Actions run of this exact snapshot has been observed**. The Linux results of this pass are in `CHANGELOG.md` (2026-12-16) and `docs/QUALITY-AND-VERIFICATION.md`; they do not establish production readiness.
+
+**Verification status.** The table below is the last fully recorded Windows run, of the 2026-12-05 snapshot, **locally on Windows x64 with Node.js v24.16.0 only**. Later changes have been verified only as stated after the table. GitHub Actions results for this snapshot have **not** been established: Linux, macOS and Node 22 results are pending, and the six-job matrix must not be read as having passed. CI coverage would not be exhaustive end-to-end testing on every machine or project configuration in any case.
+
+### Verification status of the current snapshot
+
+Package `code-guardian-ai` 0.3.1; Windows x64, Node.js v24.16.0; run locally by the project owner (full detail and limits: [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md) section 17).
+
+| Check | Result |
+|---|---|
+| Full test suite | 2,038 tests in 34 suites (runner count): 1,976 passed, 0 failed, 62 skipped |
+| Focused model-output tests | 33 passed, 0 failed, 0 skipped |
+| Focused prompt, MCP and security regression tests | 106 total: 104 passed, 0 failed, 2 skipped |
+| Type check (`npm run typecheck`) | passed |
+| Production build | passed (build manifest: 133 source files, 133 compiled files) |
+| Package smoke test (`npm run pack:smoke`) | passed: tarball contents and exclusions, clean install, Windows CLI launchers, installed `doctor`, `scan` and `find`, MCP `initialize`, `tools/list`, `get_codebase_context`, clean shutdown, global install |
+| Windows evidence gate (as it was then) | 18 required process-safety and ACL tests passed (the gate has grown since, to 46 tests) |
+| Production dependency audit (`npm audit --omit=dev`) | 0 vulnerabilities found (production dependencies only, at the time of the run) |
+
+**Later owner-reported Windows run (before the Windows security coverage changes of 2026-12-12).** The project owner reported a full local run of 2,311 tests: 2,210 passed, 0 failed, 101 skipped, and a separate pass of the NTFS tunneling test (184/184). The date and the exact environment of that run were not recorded in this repository, and **it is not verification of the 2026-12-12 changes** (the new junction, removal-race, ACL and reparse-point tests and the 43-test gate). Those have been run on Linux only, where the Windows-only tests are skipped; they need a Windows rerun, with the exact commands in `docs/QUALITY-AND-VERIFICATION.md` (section 3), before any Windows claim is made for them.
+
+**Most recent owner-reported full Windows run (after the cleanup-content recheck patch; Windows x64, Node.js v24.16.0, local, not CI; date not recorded).** 2,361 tests: 2,273 passed, 0 failed, 88 skipped. It predates the 2026-12-13 corrections to the SQLite cache ACL fallback test and the new SDDL helper tests, so it does not verify them, and it does not show that the 45-test or the 46-test gate passes.
+
+The 62 skipped tests of the 2026-12-05 run are platform, environment or optional-test skips (for example tests that need symbolic links, POSIX permissions, a non-Windows platform or a browser), and are not counted as passes. **Not established for this snapshot:** Linux, macOS and Node 22 results (including GitHub Actions), the six-job matrix, runs inside real AI clients, and any publication to npm. The audit result covers production dependencies only; it does not show that no vulnerability exists anywhere.
 
 ---
 
@@ -773,3 +848,51 @@ Tests, source-only development files, local caches, and workspace data are not i
 ## License
 
 GuardStack AI is released under the [MIT License](LICENSE).
+
+## Duplicate and redundant code detection
+
+Seven rules look for repeated or redundant code. Each says how it knows, and none claims two functions behave the same.
+
+| Rule | What it means | Confidence |
+| --- | --- | --- |
+| `duplicate-body` | Same body once whitespace is ignored, with the same parameter count. Functions, methods and whole classes. | high |
+| `similar-structure` | Same syntax tree after renaming locals and normalizing literals and type annotations. Called names and property names must match. | medium; low for UI components, decorator-registered code, framework entry points, adapter/handler/strategy directories and groups of more than 8 |
+| `near-duplicate` | Overlap of normalized token shingles at or above `nearDuplicateThreshold` (default 0.82), same parameter count. **A hint, never a confirmed duplicate.** | always low, severity low |
+| `repeated-logic` | The same run of 3 consecutive statements (every name the function declares, parameters and variables, renamed by order of use; literals normalized; called functions, imported and global names and member names kept) inside two or more functions that differ elsewhere. Only runs with logic are hashed: a branch plus a call, or at least two different calls. Pairs already reported as exact, structural or near duplicates are left to those findings. **A hint, never a confirmed duplicate; no canonical implementation is suggested.** | always low, severity low |
+| `redundant-wrapper` | The whole body is one call to another function with the function's own plain parameters, in order. | high only for a private wrapper of a function in the same file; medium for a private wrapper of an imported function; low for exported wrappers and for callees that cannot be resolved |
+| `duplicate-symbol` | Same name in several files (name only). | low |
+| `compat-shim` | A small file whose own path says it is a compatibility layer (a path segment such as `compat`, `legacy`, `deprecated`, `shim`, `polyfill`, `backcompat`) that declares nothing and only re-exports modules of this project, while other non-test files still import through it. Not reported for tests, entry points, package public entries or damaged files, and a re-export-only barrel without such a name is never reported. Files over 30 lines are not considered. | severity low; confidence medium on a complete scan, low on a partial one |
+
+Every duplicate finding carries a structured `duplicate` object: detection type, similarity and how it was measured, confidence, source locations, the implementation to reuse and why, and per-location parameter, call and identifier differences.
+
+What is deliberately **not** reported: forwarders that reorder, drop or add arguments, use defaults or destructuring, add a literal or transform an argument, catch errors, change types or async-ness, or have a second statement (adapters); wrappers of globals such as `String` or `parseInt`; overloads, accessors, constructors, dunder methods; methods of classes that extend or implement something (as structural matches); React components, route handlers and decorated functions (as near-duplicates).
+
+`nearDuplicateThreshold` (0.5 to 1) tunes near-duplicates; `"rules": { "near-duplicate": "off" }` disables them. Raising the threshold in a change is reported by `validate` as a weakened configuration.
+
+Known limits: functions under 120 characters (exact) or 40 tokens (structural, near) are not compared; near-duplicate scores above roughly 130 tokens are estimates from a 128-value sketch; wrapper callees are resolved by name in the same file or through a direct import only (not barrels, aliases or packages); `repeated-logic` only compares runs of 3 consecutive statements at the top level of a function body (at most 24 runs hashed per function, at most 80 statements read). A function that exceeds this is named in the finding's caveats and counted in the analysis limits (`guardian scan`, `scan --json` `analysisLimits`, `guard` and `check` output), so a clean result is never read as full coverage. Every name the function declares (its parameters and its variables, whether declared inside the run or before it) is renamed by order of use inside the run, so the same logic matches under other names; called functions, imported and global names and member names (`account.owner`, a keyword argument such as `timeout=`) are compared as written. Renaming matches variables by where they are used, not by what they hold, so a swapped argument order that uses each variable once can look identical; that is one reason the finding is always a low-confidence hint. Overlapping matches become one finding spanning the whole run, and each finding names exactly two functions, so a new copy only adds the pairs it takes part in. A block shared by more than 8 functions is treated as a convention and not reported (the limits say how many were left out). The rule skips React components, test files, framework entry points, registered handlers, overrides of an inherited method, and pairs already reported as exact, structural or near duplicates. It reports at most 60 findings, does not look for code repeated inside one function, and is not part of the maturity drift rules or the cross-module severity raise.
+
+`"rules": { "repeated-logic": "off" }` disables it. The cache format is version 12 (10 added the window hashes, 11 changed how they are normalized, 12 records import bindings so redundant wrappers resolve through aliases, default and namespace imports and barrels); a cache from an older version is rebuilt, never compared.
+
+## Architecture graph and bloat heatmaps
+
+`guardian graph export` writes the dependency topology that `scan` already computes (files, modules, packages, import, type-only, re-export, require and lazy edges, cycles, layers, no-importer leads, duplicate clusters, per-function cyclomatic complexity) as one deterministic, versioned JSON document. `guardian graph report` turns the same document into a single local HTML file with graph navigation, search, severity/confidence filters, a complexity treemap, duplicate comparison and an analysis-completeness banner. Nothing is uploaded: the report carries a policy that forbids every network request, and no source code is embedded unless you pass `--snippets`.
+
+```bash
+guardian graph export -o graph.json --min-severity medium
+guardian graph report                       # .guardian/architecture.html
+guardian graph report --path "src/**" --snippets
+guardian graph validate graph.json
+```
+
+Complexity is measured for TypeScript, TSX, JavaScript and Python only; other files have no value, never an estimate. Anything that says "no importer found" is a lead with a certainty label, never a verdict. Full documentation: [docs/architecture-graph.md](docs/architecture-graph.md) and [docs/graph-schema.md](docs/graph-schema.md).
+
+Output files (`-o`, and the default `.guardian/architecture.html`) are written through the secure file layer: a symbolic-link or junction parent directory is refused, the destination is replaced by rename rather than opened, and a failure removes only what the command created. Filters: `--path` (gitignore syntax), `--module`, `--rule`, `--min-severity`, `--min-certainty confirmed|high|medium|low|unknown` (applies to findings, cycles, leads, hotspots and functions; `confirmed` keeps only measured or structural facts such as cycles and clean function counts), `--cycles-only`, `--with-findings`; they combine as an intersection. `guardian graph validate` exits 0 for a valid document, 1 for an invalid one (including another major schema version or metrics that do not add up), and 2 when the file is missing or is not JSON. Measured limits and known limitations: [docs/QUALITY-AND-VERIFICATION.md](docs/QUALITY-AND-VERIFICATION.md).
+
+## Pre-commit diff guard
+
+`guardian hook install` adds a Git pre-commit hook that runs `guardian guard --staged`: it analyses the **staged content** (not the
+working tree), compares it with `HEAD`, and blocks the commit only for findings the change **introduces** and the policy puts in the
+block tier (by default: severity high, confidence at least medium). An existing hook is kept and still runs first. A commit can be
+skipped on purpose with `GUARDIAN_BYPASS="<reason>" git commit`, which is recorded. The same policy runs in CI with
+`guardian guard --base origin/main`. See [docs/pre-commit-guard.md](docs/pre-commit-guard.md) for the policy format, the hook
+behaviour and CI examples ([docs/ci](docs/ci)).

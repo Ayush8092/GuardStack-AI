@@ -1,8 +1,8 @@
 import type { Node } from '@vscode/tree-sitter-wasm';
 import type { ParseInput } from './parser.js';
-import type { Extracted, ImportKind, ImportRef, ReExport, Suppression, Sym, UnusedImport } from './types.js';
+import type { Extracted, ImportKind, ImportRef, Member, ReExport, Suppression, Sym, UnusedImport } from './types.js';
 import { hasParseError } from './health.js';
-import { structuralHash, bodyHash, codeText, docstring, kids, lineOf, oneLine, rangeOf, summarizeNames, text, within, type Range } from './util.js';
+import { blockWindows, fingerprint, localNames, structuralHash, bodyHash, codeText, docstring, docstringNotes, kids, lineOf, oneLine, rangeOf, summarizeNames, text, within, type Range } from './util.js';
 
 const COMMENT_RULES: [kind: string, pattern: RegExp][] = [
   ['type: ignore', /#\s*type:\s*ignore/],
@@ -31,9 +31,10 @@ function signature(def: Node, source: string): string {
   return oneLine(codeText(def, source, body ? body.startIndex : def.endIndex)).replace(/:\s*(?:#.*)?$/, '');
 }
 
-const docField = (def: Node): { doc?: string } => {
+const docField = (def: Node): { doc?: string; notes?: string[] } => {
   const doc = docstring(def);
-  return doc ? { doc } : {};
+  const notes = docstringNotes(def);
+  return { ...(doc ? { doc } : {}), ...(notes ? { notes } : {}) };
 };
 
 function publicMethods(classNode: Node): string[] {
@@ -42,6 +43,131 @@ function publicMethods(classNode: Node): string[] {
     .filter((member): member is Node => member?.type === 'function_definition')
     .map((member) => member.childForFieldName('name')?.text ?? '')
     .filter((name) => name && !name.startsWith('_'));
+}
+
+type Facts = Pick<Sym, 'bodyHash' | 'structHash' | 'params' | 'returns' | 'async' | 'calls' | 'free' | 'tokens' | 'sketch' | 'jsx' | 'forwards' | 'registered' | 'windows' | 'windowsTruncated'>;
+const MAX_PARAMS = 24;
+const MAX_MEMBERS = 64;
+const flatType = (node: Node | null | undefined): string => text(node).replace(/\s+/g, '').slice(0, 40);
+// Decorators that only change how a method is called, not what registers it with a framework.
+const PLAIN_DECORATOR = /^@(?:staticmethod|classmethod|functools\.cache|cache|lru_cache(?:\(.*\))?|functools\.lru_cache(?:\(.*\))?|override|typing\.override)$/;
+
+// One descriptor per parameter (see Sym.params); `self` and `cls` of a method are left out. `plain` means every parameter is a bare name
+// (optionally annotated or a *args / **kwargs collector) with no default value.
+function parameterList(def: Node, method: boolean): { list: string[]; names: string[]; plain: boolean } {
+  const list: string[] = [];
+  const names: string[] = [];
+  let plain = true;
+  for (const p of kids(def.childForFieldName('parameters'))) {
+    if (p.type === 'comment' || p.type === 'keyword_separator' || p.type === 'positional_separator') continue;
+    let name = '';
+    let type = '';
+    let withDefault = false;
+    if (p.type === 'identifier') name = p.text;
+    else if (p.type === 'typed_parameter') {
+      const inner = kids(p).find((c) => c.type !== 'type');
+      type = flatType(p.childForFieldName('type'));
+      name = inner?.type === 'list_splat_pattern' ? `*${text(kids(inner)[0])}` : inner?.type === 'dictionary_splat_pattern' ? `**${text(kids(inner)[0])}` : text(inner);
+    } else if (p.type === 'default_parameter' || p.type === 'typed_default_parameter') {
+      name = text(p.childForFieldName('name'));
+      type = flatType(p.childForFieldName('type'));
+      withDefault = true;
+    } else if (p.type === 'list_splat_pattern') name = `*${text(kids(p)[0])}`;
+    else if (p.type === 'dictionary_splat_pattern') name = `**${text(kids(p)[0])}`;
+    else {
+      name = '()';
+      plain = false;
+    }
+    if (!name) continue;
+    if (method && names.length === 0 && (name === 'self' || name === 'cls')) continue;
+    if (withDefault) plain = false;
+    names.push(name);
+    list.push(`${name}${withDefault ? '=' : ''}${type ? `:${type}` : ''}`);
+  }
+  return { list: list.slice(0, MAX_PARAMS), names, plain: plain && list.length <= MAX_PARAMS };
+}
+
+// `return g(a, b)` as the only statement (a docstring may precede it), with exactly the function's own parameters in order. A bare
+// statement `g(a, b)` is recorded with `discards`: the wrapper returns None even when `g` returns a value.
+function forwardedCall(def: Node, names: string[], own: string): { callee: string; discards?: true } | undefined {
+  const body = def.childForFieldName('body');
+  if (!body || names.length === 0) return undefined;
+  const statements = kids(body).filter((c) => c.type !== 'comment');
+  const first = statements[0];
+  if (first?.type === 'expression_statement' && kids(first)[0]?.type === 'string') statements.shift();
+  if (statements.length !== 1) return undefined;
+  const only = statements[0];
+  if (only.type !== 'return_statement' && only.type !== 'expression_statement') return undefined;
+  let expr: Node | undefined = kids(only)[0];
+  while (expr?.type === 'await' || expr?.type === 'parenthesized_expression') expr = kids(expr)[0];
+  if (expr?.type !== 'call') return undefined;
+  const callee = expr.childForFieldName('function');
+  // `mod.fn(a, b)` is recorded as 'mod.fn' (one level, plain identifiers): the analysis keeps it only when `mod` is an imported module.
+  let calleeName: string | undefined;
+  if (callee?.type === 'identifier') calleeName = callee.text;
+  else if (callee?.type === 'attribute' && callee.childForFieldName('object')?.type === 'identifier' && callee.childForFieldName('attribute')?.type === 'identifier') calleeName = `${text(callee.childForFieldName('object'))}.${text(callee.childForFieldName('attribute'))}`;
+  if (!calleeName || calleeName === own) return undefined;
+  const args = kids(expr.childForFieldName('arguments')).filter((c) => c.type !== 'comment');
+  const sent = args.map((a) => (a.type === 'identifier' ? a.text : a.type === 'list_splat' ? `*${text(kids(a)[0])}` : a.type === 'dictionary_splat' ? `**${text(kids(a)[0])}` : ''));
+  return sent.length === names.length && sent.every((a, i) => a === names[i]) ? { callee: calleeName, ...(only.type === 'expression_statement' ? { discards: true as const } : {}) } : undefined;
+}
+
+function pyFacts(def: Node, method: boolean): Facts {
+  const body = def.childForFieldName('body');
+  const print = fingerprint([def.childForFieldName('parameters'), body], (n) => storeScope(n).store);
+  const facts: Facts = {};
+  const hash = bodyHash(body);
+  if (hash) facts.bodyHash = hash;
+  if (!print) return facts;
+  if (print.structHash) facts.structHash = print.structHash;
+  const { list, names, plain } = parameterList(def, method);
+  facts.params = list;
+  const returns = flatType(def.childForFieldName('return_type'));
+  if (returns) facts.returns = returns;
+  if (def.children.some((c) => c?.type === 'async')) facts.async = true;
+  if (print.calls.length > 0) facts.calls = print.calls;
+  if (print.free.length > 0) facts.free = print.free;
+  facts.tokens = print.tokens;
+  if (print.sketch) facts.sketch = print.sketch;
+  if (body?.type === 'block') {
+    const { windows, truncated } = blockWindows(kids(body), (n) => storeScope(n).store, localNames([def.childForFieldName('parameters'), body], (n) => storeScope(n).store));
+    if (windows.length > 0) facts.windows = windows;
+    if (truncated) facts.windowsTruncated = true;
+  }
+  const forwarded = plain ? forwardedCall(def, names, text(def.childForFieldName('name'))) : undefined;
+  if (forwarded) facts.forwards = forwarded;
+  return facts;
+}
+
+// Methods with a body. Dunder methods, properties and anything registered by a decorator are conventions, so they are not compared.
+function pyMembers(classNode: Node): Member[] {
+  const out: Member[] = [];
+  for (const member of kids(classNode.childForFieldName('body'))) {
+    const def = member.type === 'decorated_definition' ? member.childForFieldName('definition') : member;
+    if (def?.type !== 'function_definition') continue;
+    const name = text(def.childForFieldName('name'));
+    if (!name || (name.startsWith('__') && name.endsWith('__'))) continue;
+    const decorators = member.type === 'decorated_definition' ? kids(member).filter((c) => c.type === 'decorator').map((d) => d.text.trim()) : [];
+    if (decorators.some((d) => /^@(?:property|abstractmethod|abc\.abstractmethod)\b|\.setter$|\.getter$/.test(d))) continue;
+    const facts = pyFacts(def, true);
+    if (decorators.some((d) => !PLAIN_DECORATOR.test(d))) facts.registered = true;
+    if (facts.tokens === undefined && facts.bodyHash === undefined) continue;
+    out.push({ name, line: def.startPosition.row + 1, ...facts });
+    if (out.length >= MAX_MEMBERS) break;
+  }
+  return out;
+}
+
+function pyClassFacts(classNode: Node): Pick<Sym, 'bodyHash' | 'structHash' | 'members'> {
+  const body = classNode.childForFieldName('body');
+  const facts: Pick<Sym, 'bodyHash' | 'structHash' | 'members'> = {};
+  const hash = bodyHash(body);
+  if (hash) facts.bodyHash = hash;
+  const struct = structuralHash([body], (n) => storeScope(n).store);
+  if (struct) facts.structHash = struct;
+  const members = pyMembers(classNode);
+  if (members.length > 0) facts.members = members;
+  return facts;
 }
 
 function insideFunction(node: Node): boolean {
@@ -106,8 +232,8 @@ export function extractPython({ root, source, query, path: filePath }: ParseInpu
         ...docField(def),
         ...(hasParseError(def) ? { partial: true as const } : {}),
         exportName: name.startsWith('_') ? undefined : name,
-        bodyHash: bodyHash(def.childForFieldName('body')),
-        structHash: structuralHash([def.childForFieldName('parameters'), def.childForFieldName('body')], (n) => storeScope(n).store),
+        ...pyFacts(def, false),
+        ...(node.type === 'decorated_definition' && kids(node).some((c) => c.type === 'decorator') ? { registered: true as const } : {}),
       });
     } else if (def.type === 'class_definition') {
       const methods = publicMethods(def);
@@ -120,6 +246,7 @@ export function extractPython({ root, source, query, path: filePath }: ParseInpu
         ...docField(def),
         ...(hasParseError(def) ? { partial: true as const } : {}),
         exportName: name.startsWith('_') ? undefined : name,
+        ...pyClassFacts(def),
       });
     } else if (def.type === 'expression_statement') {
       const assignment = kids(def).find((c) => c.type === 'assignment');
@@ -150,7 +277,7 @@ export function extractPython({ root, source, query, path: filePath }: ParseInpu
         const aliased = item.type === 'aliased_import';
         const dotted = aliased ? text(item.childForFieldName('name')) : item.text;
         const alias = aliased ? text(item.childForFieldName('alias')) : '';
-        imports.push({ source: dotted, names: ['*'], line, kind, typeOnly });
+        imports.push({ source: dotted, names: ['*'], line, kind, typeOnly, ...(aliased ? { bindings: [{ local: alias || dotted, imported: '*' }] } : !dotted.includes('.') ? { bindings: [{ local: dotted, imported: '*' }] } : {}) });
         bindings.push({ local: alias || dotted.split('.')[0], source: dotted, line, skip: rangeOf(node), intentional });
       }
       return;
@@ -159,7 +286,7 @@ export function extractPython({ root, source, query, path: filePath }: ParseInpu
     const moduleName = text(node.childForFieldName('module_name'));
     const wildcard = kids(node).some((c) => c.type === 'wildcard_import');
     const items = present(node.childrenForFieldName('name')).map(importedItem);
-    imports.push({ source: moduleName, names: wildcard ? ['*'] : items.map((i) => i.imported), line, kind, typeOnly });
+    imports.push({ source: moduleName, names: wildcard ? ['*'] : items.map((i) => i.imported), line, kind, typeOnly, ...(wildcard || items.length === 0 ? {} : { bindings: items.slice(0, 256).map((i) => ({ local: i.local, imported: i.imported })) }) });
 
     if (!wildcard && moduleName !== '__future__') {
       for (const item of items) bindings.push({ local: item.local, source: moduleName, line, skip: rangeOf(node), intentional });

@@ -4,6 +4,7 @@ import { indexProject } from '../../core/ast/indexer.js';
 import { describeCoverage, renderValidation } from '../../core/ast/report.js';
 import type { Severity } from '../../core/ast/analysis.js';
 import { validateProject } from '../../core/validation/delta.js';
+import { validateStaged } from '../../core/validation/staged.js';
 import { closeDb } from '../../db/client.js';
 
 const RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
@@ -25,6 +26,8 @@ export type CheckOptions = {
   failOn?: string;
   failOnPartial?: boolean;
   configPolicy?: string;
+  // Analyse the git index (what the next commit would contain) instead of the working tree.
+  staged?: boolean;
 };
 
 // Exit code 1 means the check failed one of the requested conditions; 0 means none was triggered. Usage and runtime
@@ -35,10 +38,16 @@ export async function check(opts: CheckOptions): Promise<void> {
   const policy = (opts.configPolicy ?? 'warn') as ConfigPolicy;
   if (!CONFIG_POLICIES.includes(policy)) throw new Error('--config-policy must be warn, fail or approve');
 
+  if (opts.staged && opts.base) throw new Error('--staged and --base cannot be combined');
+
   const ctx = createContext(opts.root);
   try {
-    const project = await indexProject(ctx);
-    const { validation } = await validateProject(ctx, project, { base: opts.base });
+    const { project, validation } = opts.staged
+      ? await validateStaged(ctx, { maturity: true })
+      : await (async () => {
+          const indexed = await indexProject(ctx);
+          return { project: indexed, validation: (await validateProject(ctx, indexed, { base: opts.base, maturity: true })).validation };
+        })();
 
     const failures: string[] = [];
     const limit = opts.failOn as Severity | undefined;

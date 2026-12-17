@@ -1,21 +1,53 @@
-﻿name: Publish to npm
+name: Publish to npm
 
 on:
   push:
     tags:
       - "v*"
 
+# Least privilege by default; each job asks for what it needs.
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: npm-publish-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Publishing needs more than "this commit is on main and the Linux npm checks pass": the exact tagged commit must have a successful run of
+  # the six-job CI matrix (Linux, macOS, Windows x Node 22, 24) including the Windows evidence step. If CI has not finished or failed, this
+  # job fails and nothing is published; re-run this workflow from the Actions tab once CI is green for the commit.
+  verify-ci:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Require a successful CI matrix for this exact commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/assert-ci-success.mjs
+
+  publish:
+    needs: verify-ci
+    runs-on: ubuntu-latest
+    # Not enabled, on purpose: a GitHub Environment with required reviewers would add a manual approval before publishing. It also adds
+    # the environment name to the OIDC token that npm trusted publishing checks, so it is only safe to turn on after confirming the
+    # trusted-publisher entry on npmjs.com accepts it (see docs/release-verification.md). Creating the environment first matters:
+    # a name that does not exist is created WITHOUT reviewers.
+    #   environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout

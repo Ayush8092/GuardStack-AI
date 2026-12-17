@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type * as TS from '@vscode/tree-sitter-wasm';
+import { measureComplexity } from './complexity.js';
 import { extractJs } from './extract-js.js';
 import { extractPython } from './extract-py.js';
 import { assessParse, exceedsBudget } from './health.js';
@@ -71,12 +72,14 @@ export function parseFile(relPath: string, lang: Lang, source: string): FileInfo
     const extracted = lang === 'python' ? extractPython(input) : extractJs(input);
     // Tree-sitter always returns a tree, repairing what it cannot parse. The repairs are recorded, never hidden.
     const parse = assessParse(tree.rootNode, lang, source);
+    const complexity = measureComplexity(input);
     return {
       path: relPath,
       lang,
       bytes: Buffer.byteLength(source),
       lines: source.split('\n').length,
       ...extracted,
+      ...(complexity ? { complexity } : {}),
       ...(parse ? { parse } : {}),
     };
   } finally {

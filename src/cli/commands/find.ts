@@ -16,7 +16,7 @@ export async function find(query: string, opts: { root?: string; json?: boolean;
   try {
     const project = await indexProject(ctx);
     const { graph } = analyzeProject(project, ctx.config);
-    const result = findReusable(project, graph, query, limit);
+    const result = findReusable(project, graph, query, limit, ctx.config.pythonRoots);
     if (opts.json) {
       out(JSON.stringify({ complete: project.complete, configProblems: project.configProblems, ...result }, null, 2));
       return;

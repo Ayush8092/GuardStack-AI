@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { currentUserSid, readSddls } from '../src/db/windows-acl.js';
-import { daclFlags, explicitAcesFor, inheritanceProblems, inheritedAcesFor, restoreFailureReport } from './acl-sddl.js';
+import { daclFlags, inheritanceProblems, inheritedAcesFor, restoreBlockers, restoreFailureReport } from './acl-sddl.js';
 import { cleanup, workspace } from './helpers.js';
 import { icacls, restoreAndVerify, restrict } from './windows-icacls.js';
 
@@ -59,7 +59,7 @@ test('real Windows: the D: -> D:AI normalization of a restored directory changes
     const beforeControl = readSddls(paths(control));
     originalSddl = beforeTouched[0] as string;
     t.diagnostic(`original ACL of the directory (SDDL): ${originalSddl}`);
-    const direct = [...explicitAcesFor(originalSddl, [sid], 'deny'), ...explicitAcesFor(originalSddl, ['S-1-5-18', 'S-1-5-32-544'])];
+    const direct = restoreBlockers(originalSddl, sid);
     assert.deepEqual(direct, [], `the test cannot restore this directory exactly: it already has entries of its own that restore() would remove. SDDL: ${originalSddl}`);
 
     // The normalization under test: exactly the restrict-then-restore of the cache fallback test, verified by reading the restored DACL back.

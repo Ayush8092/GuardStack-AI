@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { aceList, aces, addedAces, addedDenyFor, daclFlags, daclSection, denyAces, explicitAcesFor, inheritanceProblems, inheritedAcesFor, isDeny, repairCommand, restoreFailureReport, restoreProblems } from './acl-sddl.js';
+import { aceList, aces, addedAces, addedDenyFor, daclFlags, daclSection, denyAces, explicitAcesFor, inheritanceProblems, inheritedAcesFor, isDeny, repairCommand, restoreBlockers, restoreFailureReport, restoreProblems } from './acl-sddl.js';
 
 // The SDDL comparison rules that test/cache-state-dir-windows-acl.test.ts relies on, run on every platform against SYNTHETIC SDDL strings written in the format
 // the .NET security APIs return. This checks how the comparison reads and judges SDDL text. It does not show what Windows or icacls.exe does to a real directory:
@@ -191,14 +191,64 @@ test('inherited entries are found by trustee (S-1-5-4 is written IU) and only wh
   assert.deepEqual(inheritedAcesFor(`${sddl('AI')}S:AI(AU;SAID;FA;;;IU)`, ['S-1-5-4']), [], 'a SACL entry is not a DACL entry');
 });
 
-test('the repair command names the deny removal and BOTH grant removals, and the failure report carries it together with the earlier failure', () => {
+test('the repair command names the deny removal, BOTH grant removals and the explicit allow entry of the current user, and the failure report carries it together with the earlier failure', () => {
   const dir = 'C:\\Users\\x\\AppData\\Local\\Temp\\guardian-acl-fallback-1\\workspace\\.guardian';
   const command = repairCommand(dir, USER);
-  assert.equal(command, `icacls "${dir}" /remove:d *${USER} /remove:g *S-1-5-18 /remove:g *S-1-5-32-544`);
+  assert.equal(command, `icacls "${dir}" /remove:d *${USER} /remove:g *S-1-5-18 /remove:g *S-1-5-32-544 /remove:g *${USER}`);
   const report = restoreFailureReport(dir, USER, 'attempt 3: icacls.exe failed', 'AssertionError: the restored ACL differs');
   for (const part of [`COULD NOT RESTORE the ACL of ${dir}`, 'attempt 3: icacls.exe failed', '/remove:d', '/remove:g *S-1-5-18', '/remove:g *S-1-5-32-544', 'the test had already failed with: AssertionError: the restored ACL differs']) {
     assert.ok(report.includes(part), `${part} is missing from: ${report}`);
   }
-  assert.equal(report.split('/remove:g').length - 1, 2, 'both /remove:g operations');
+  assert.equal(report.split('/remove:g').length - 1, 3, 'the SYSTEM and Administrators grants and the explicit allow entry of the current user');
   assert.equal(restoreFailureReport(dir, USER, 'why').includes('had already failed'), false, 'no earlier failure, none reported');
+});
+
+// ---- The built-in Administrator account (GitHub Actions on Windows) --------------------------------------------------------------------------------------
+// That account is S-1-5-21-<machine>-500 and SDDL writes it as LA. The original DACL of a new directory already holds an INHERITED full-control entry for it. icacls
+// /deny then writes an EXPLICIT copy of that entry with the denied rights removed ((A;OICI;0x1f01b8;;;LA)), which /remove:d leaves behind.
+
+const ADMIN = 'S-1-5-21-1111-2222-3333-500';
+const GUEST = 'S-1-5-21-1111-2222-3333-501';
+const ADMIN_HEAD = `O:BAG:S-1-5-21-1111-2222-3333-513`;
+const adminSddl = (flags: string, ...entries: string[]): string => `${ADMIN_HEAD}D:${flags}${entries.join('')}`;
+const RUNNER_INHERITED = ['(A;OICIID;FA;;;SY)', '(A;OICIID;FA;;;BA)', '(A;OICIID;FA;;;LA)', '(A;OICIID;0x1200a9;;;BU)'];
+const DENY_LA = '(D;OICI;0x47;;;LA)';
+const REDUCED_LA = '(A;OICI;0x1f01b8;;;LA)';
+
+test('the built-in Administrator account is found under its SDDL alias LA, the guest account under LG, other accounts only by their SID', () => {
+  const s = adminSddl('AI', DENY_LA, REDUCED_LA, ...RUNNER_INHERITED);
+  assert.deepEqual(explicitAcesFor(s, [ADMIN], 'deny'), [DENY_LA]);
+  assert.deepEqual(explicitAcesFor(s, [ADMIN], 'allow'), [REDUCED_LA]);
+  assert.deepEqual(inheritedAcesFor(s, [ADMIN]), ['(A;OICIID;FA;;;LA)']);
+  assert.deepEqual(explicitAcesFor(adminSddl('AI', '(D;OICI;0x47;;;LG)'), [GUEST], 'deny'), ['(D;OICI;0x47;;;LG)']);
+  assert.deepEqual(explicitAcesFor(s, ['S-1-5-21-1111-2222-3333-1001']), [], 'an ordinary account is not the Administrator account');
+  assert.deepEqual(explicitAcesFor(adminSddl('AI', `(D;OICI;0x47;;;${ADMIN})`), [ADMIN], 'deny'), [`(D;OICI;0x47;;;${ADMIN})`], 'the spelled-out SID still matches');
+  assert.deepEqual(explicitAcesFor(s, ['S-1-5-32-544']), [], 'BA is the Administrators group, not the Administrator account');
+});
+
+test('the deny entry of the Administrator account is recognised as added by the restriction, and a deny entry that was already there is not', () => {
+  const original = adminSddl('AI', ...RUNNER_INHERITED);
+  const restricted = adminSddl('AI', DENY_LA, '(A;OICI;FA;;;SY)', '(A;OICI;FA;;;BA)', REDUCED_LA, ...RUNNER_INHERITED);
+  assert.deepEqual(addedDenyFor(original, restricted, ADMIN), [DENY_LA]);
+  const inheritedDeny = '(D;OICIID;0x40;;;LA)';
+  assert.deepEqual(addedDenyFor(adminSddl('AI', inheritedDeny, ...RUNNER_INHERITED), adminSddl('AI', DENY_LA, inheritedDeny, ...RUNNER_INHERITED), ADMIN), [DENY_LA], 'only the new one');
+  assert.deepEqual(addedDenyFor(adminSddl('AI', inheritedDeny, ...RUNNER_INHERITED), adminSddl('AI', inheritedDeny, ...RUNNER_INHERITED), ADMIN), [], 'nothing added: no deny entry is claimed to be new');
+});
+
+test('the explicit allow entry that icacls leaves for the Administrator account is a restore problem, and the original inherited entries are what a correct restore must leave', () => {
+  const original = adminSddl('', ...RUNNER_INHERITED);
+  const leftBehind = adminSddl('AI', REDUCED_LA, ...RUNNER_INHERITED);
+  const problems = restoreProblems(original, leftBehind);
+  assert.ok(problems.some((p) => p.startsWith('the entries differ') && p.includes(`added: ${REDUCED_LA}`)), problems.join(' | '));
+  assert.deepEqual(restoreProblems(original, adminSddl('AI', ...RUNNER_INHERITED)), [], 'the original inherited entries, including the inherited one for LA, are what must remain');
+});
+
+test('restoreBlockers lists the entries restore() would destroy: explicit entries of the current user (either type) and of SYSTEM and Administrators, never inherited ones', () => {
+  assert.deepEqual(restoreBlockers(adminSddl('', ...RUNNER_INHERITED), ADMIN), [], 'a runner directory: only inherited entries, including one for the current user');
+  assert.deepEqual(restoreBlockers(sddl('', ...INHERITED), USER), []);
+  assert.deepEqual(restoreBlockers(adminSddl('AI', REDUCED_LA, ...RUNNER_INHERITED), ADMIN), [REDUCED_LA], 'an explicit allow entry of the user');
+  assert.deepEqual(restoreBlockers(adminSddl('AI', DENY_LA, ...RUNNER_INHERITED), ADMIN), [DENY_LA], 'an explicit deny entry of the user');
+  assert.deepEqual(restoreBlockers(sddl('', EXPLICIT_SY, EXPLICIT_BA, ...INHERITED), USER), [EXPLICIT_SY, EXPLICIT_BA]);
+  assert.deepEqual(restoreBlockers(sddl('', `(A;OICI;FA;;;${USER})`, ...INHERITED), USER), [`(A;OICI;FA;;;${USER})`]);
+  assert.deepEqual(restoreBlockers(`${sddl('', ...INHERITED)}S:AI(AU;SA;FA;;;SY)`, USER), [], 'a SACL entry is not a DACL entry');
 });

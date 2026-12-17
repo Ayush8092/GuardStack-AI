@@ -4,7 +4,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { closeDb, openDb, type Db } from '../src/db/client.js';
 import { currentUserSid, readSddls } from '../src/db/windows-acl.js';
-import { addedDenyFor, daclFlags, explicitAcesFor, inheritanceProblems, restoreFailureReport, restoreProblems } from './acl-sddl.js';
+import { addedDenyFor, daclFlags, inheritanceProblems, restoreBlockers, restoreFailureReport, restoreProblems } from './acl-sddl.js';
 import { cleanup, workspace } from './helpers.js';
 import { privateDir, restore, restoreAndVerify, restrict } from './windows-icacls.js';
 
@@ -61,10 +61,11 @@ test('real Windows: openDb falls back to in-memory SQLite when its .guardian dir
     fs.mkdirSync(guardian);
     [originalSddl] = readSddls([guardian]);
     t.diagnostic(`original ACL of .guardian (SDDL): ${originalSddl}`);
-    // restore() removes every deny entry of the current user and every grant of SYSTEM and Administrators that is set directly on .guardian. A directory the kernel
-    // just created from its parent carries none of those directly (its entries are inherited, and icacls leaves inherited entries alone). If this one does, restore()
-    // could not put the ACL back exactly: stop BEFORE changing anything instead of destroying an entry the test did not add.
-    const direct = [...explicitAcesFor(originalSddl, [sid], 'deny'), ...explicitAcesFor(originalSddl, ['S-1-5-18', 'S-1-5-32-544'])];
+    // restore() removes by SID every entry of the current user (deny AND allow) and every grant of SYSTEM and Administrators that is set directly on .guardian. A
+    // directory the kernel just created from its parent carries none of those directly (its entries are inherited, and icacls leaves inherited entries alone). If this
+    // one does, restore() could not put the ACL back exactly: stop BEFORE changing anything instead of destroying an entry the test did not add. An INHERITED allow
+    // entry of the current user is fine and expected (the built-in Administrator account, alias LA, has one on a GitHub Actions runner): only entries set directly count.
+    const direct = restoreBlockers(originalSddl, sid);
     assert.deepEqual(direct, [], `the test cannot restore this directory exactly: it already has entries of its own that restore() would remove. SDDL: ${originalSddl}`);
 
     restricted = true; // from here the finally block restores

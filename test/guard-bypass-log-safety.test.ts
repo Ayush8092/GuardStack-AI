@@ -20,12 +20,23 @@ const victimIn = (): { dir: string; victim: string } => {
 };
 const read = (file: string): string => fs.readFileSync(file, 'utf8');
 const NOW = new Date('2026-11-28T10:00:00.000Z');
+// Whether two paths name the SAME file. Comparing path strings is wrong on Windows, where one file has several spellings (8.3 short names such as RUNNER~1 against
+// runneradmin, case differences) and fs.realpathSync() does not expand short names. The file's identity (volume and file index) does not depend on the spelling.
+// Both files must exist: a missing file is an error, never "different". A file system that reports no file index falls back to the native real path.
+const sameFile = (a: string, b: string): boolean => {
+  const x = fs.statSync(a, { bigint: true });
+  const y = fs.statSync(b, { bigint: true });
+  if (x.ino !== 0n && y.ino !== 0n) return x.dev === y.dev && x.ino === y.ino;
+  const [nx, ny] = [fs.realpathSync.native(a), fs.realpathSync.native(b)];
+  return process.platform === 'win32' ? nx.toLowerCase() === ny.toLowerCase() : nx === ny;
+};
 
 test('a normal bypass creates the log (private mode where the platform has modes) and appends one JSON line per call', async () => {
   const root = repo(baseFiles());
   const first = await recordBypass(root, 'hotfix, reviewed by hand', NOW);
   assert.equal(first.problem, undefined);
-  assert.equal(first.file && fs.realpathSync(first.file), fs.realpathSync(logPath(root)));
+  assert.ok(first.file, 'the log file that was written is reported');
+  assert.equal(sameFile(first.file as string, logPath(root)), true, `the reported file must be the log in the git directory; reported ${first.file}, expected ${logPath(root)}`);
   const second = await recordBypass(root, 'second reason', NOW);
   assert.equal(second.problem, undefined);
   const lines = read(logPath(root)).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { at: string; head: string; reason: string });

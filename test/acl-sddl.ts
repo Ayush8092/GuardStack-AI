@@ -77,7 +77,16 @@ export const addedAces = (a: string[], b: string[]): string[] => {
 
 // SDDL writes a few well-known trustees as two letters. The tests use these SIDs; every other trustee is compared as the SID string.
 const SDDL_ALIAS: Record<string, string> = { 'S-1-5-18': 'SY', 'S-1-5-32-544': 'BA', 'S-1-5-4': 'IU' };
-const trusteeNames = (sid: string): string[] => [sid, ...(SDDL_ALIAS[sid] ? [SDDL_ALIAS[sid] as string] : [])];
+// The built-in Administrator account of a machine (SID S-1-5-21-<a>-<b>-<c>-500, the account GitHub Actions runs under on Windows) is written "LA" by SDDL, never as
+// the long SID, so an ACE for it has to be looked for under both names. The guest account (-501) is "LG" in the same way.
+const RID_ALIAS: Record<string, string> = { '500': 'LA', '501': 'LG' };
+const trusteeNames = (sid: string): string[] => {
+  const fixed = SDDL_ALIAS[sid];
+  if (fixed) return [sid, fixed];
+  const machineAccount = /^S-1-5-21-\d+-\d+-\d+-(\d+)$/.exec(sid);
+  const alias = machineAccount ? RID_ALIAS[machineAccount[1] as string] : undefined;
+  return alias ? [sid, alias] : [sid];
+};
 // An ACE is "(type;flags;rights;object-guid;inherit-object-guid;trustee[;resource attribute])". Splitting on ';' is safe for the ACE types icacls writes.
 const aceParts = (ace: string): { type: string; flags: string; trustee: string } => {
   const [type = '', flags = '', , , , trustee = ''] = ace.slice(1, -1).split(';');
@@ -148,9 +157,21 @@ export const inheritanceProblems = (untouchedSddl: string, actualSddl: string): 
   return problems;
 };
 
-// The complete repair for a directory that restrict() changed, for an elevated prompt: it removes the deny entry of the current user (/remove:d) and the two grants
-// (/remove:g, SYSTEM and Administrators) that restrict() added, and nothing else. Pure text, so that the exact command is unit-tested on every platform.
-export const repairCommand = (dir: string, sid: string): string => `icacls "${dir}" /remove:d *${sid} /remove:g *S-1-5-18 /remove:g *S-1-5-32-544`;
+// The entries that restore() removes by SID: every entry set directly on the directory for the current user (allow or deny) and for SYSTEM and Administrators.
+// restore() can only put the ACL back exactly when the ORIGINAL DACL has none of them, because everything it removes is then known to have been added by
+// restrict(). Entries inherited from the parent (flag ID) are never touched by icacls and are not listed. An empty list means the restore is safe.
+//   The current user's explicit ALLOW entry is on this list on purpose. When the user already has an inherited allow entry (the built-in Administrator account on
+//   a GitHub Actions runner has an inherited full-control entry), icacls /deny writes an EXPLICIT copy of it with the denied rights taken out, for example
+//   (A;OICI;0x1f01b8;;;LA), and /remove:d does not remove that copy. restore() removes it, which is only correct when the original had no such entry.
+export const restoreBlockers = (originalSddl: string, sid: string): string[] => [
+  ...explicitAcesFor(originalSddl, [sid]),
+  ...explicitAcesFor(originalSddl, ['S-1-5-18', 'S-1-5-32-544']),
+];
+
+// The complete repair for a directory that restrict() changed, for an elevated prompt: it removes the deny entry of the current user (/remove:d), the two grants
+// (/remove:g, SYSTEM and Administrators) that restrict() added and the explicit allow entry for the current user that icacls leaves behind when it applies a deny
+// over an inherited allow entry (the last /remove:g), and nothing else. Pure text, so that the exact command is unit-tested on every platform.
+export const repairCommand = (dir: string, sid: string): string => `icacls "${dir}" /remove:d *${sid} /remove:g *S-1-5-18 /remove:g *S-1-5-32-544 /remove:g *${sid}`;
 
 // What a test that could not put an ACL back must say: the directory, why, the complete repair command, and (when there is one) the failure the test had
 // already had, so that neither hides the other.

@@ -6,6 +6,7 @@ import { closeDb, openDb, type Db } from '../src/db/client.js';
 import { currentUserSid, readSddls } from '../src/db/windows-acl.js';
 import { addedDenyFor, daclFlags, inheritanceProblems, restoreBlockers, restoreFailureReport, restoreProblems } from './acl-sddl.js';
 import { cleanup, workspace } from './helpers.js';
+import { diagnoseAfterRestrict, diagnoseBeforeRestrict } from './windows-acl-diagnostics.js';
 import { privateDir, restore, restoreAndVerify, restrict } from './windows-icacls.js';
 
 // The cache directory is `<workspace>/.guardian`. When Windows denies the current user access to it (an ACL, not a mode bit), openDb() must not crash, must
@@ -37,7 +38,10 @@ test('real Windows: openDb falls back to in-memory SQLite when its .guardian dir
   const sid = currentUserSid();
   const saved = process.env.GUARDIAN_STATE_HOME;
   const dbs: Db[] = [];
+  // DIAGNOSTIC ONLY (test/windows-acl-diagnostics.ts): reports why a denied directory may still accept a write. It asserts nothing and never throws.
+  const emit = (line: string): void => t.diagnostic(`[acl-diag] ${line}`);
   let restricted = false;
+  let preserve = false;
   let originalSddl = '';
   let failure: unknown;
   try {
@@ -68,10 +72,13 @@ test('real Windows: openDb falls back to in-memory SQLite when its .guardian dir
     const direct = restoreBlockers(originalSddl, sid);
     assert.deepEqual(direct, [], `the test cannot restore this directory exactly: it already has entries of its own that restore() would remove. SDDL: ${originalSddl}`);
 
+    const diagState = diagnoseBeforeRestrict(emit, guardian, originalSddl);
+
     restricted = true; // from here the finally block restores
     restrict(guardian, sid);
     const [deniedSddl] = readSddls([guardian]);
     t.diagnostic(`restricted ACL of .guardian (SDDL): ${deniedSddl}`);
+    diagnoseAfterRestrict(emit, guardian, diagState, deniedSddl as string);
     // A deny entry for this user that the original DACL did not have. (Testing only for "some deny entry" would pass vacuously if the original had one.)
     assert.ok(addedDenyFor(originalSddl, deniedSddl, sid).length > 0, `the deny entry for the current user must be new in the ACL; original: ${originalSddl}; restricted: ${deniedSddl}`);
 
@@ -143,15 +150,28 @@ test('real Windows: openDb falls back to in-memory SQLite when its .guardian dir
     else process.env.GUARDIAN_STATE_HOME = saved;
     let problem = '';
     if (restricted) {
-      // The restore did not complete and verify inside the test: try again, read the ACL back and compare it with the original. If it still does not match, say
-      // exactly how to repair it (an elevated prompt can always do it: SYSTEM and Administrators have explicit full control).
-      const failed = restoreAndVerify(guardian, sid, originalSddl);
-      if (failed !== null) problem = restoreFailureReport(guardian, sid, failed);
+      // Retry restoration and verify the original ACL. Never delete the directory
+      // if restoration or verification fails or throws.
+      try {
+        const failed = restoreAndVerify(guardian, sid, originalSddl);
+        if (failed !== null) {
+          problem = restoreFailureReport(guardian, sid, failed);
+          preserve = true;
+        }
+      } catch (err) {
+        preserve = true;
+        problem = `ACL restoration or verification threw (${err instanceof Error ? err.name : 'unknown error'}); original ACL could not be verified`;
+      }
     }
-    try {
-      fs.rmSync(base, { recursive: true, force: true });
-    } catch (err) {
-      problem ||= `could not remove the temporary directory ${base}: ${err instanceof Error ? err.message : String(err)}`;
+    if (preserve) {
+      // The original ACL was NOT restored and verified: the directory is kept, never deleted.
+      problem += '; the temporary directory was PRESERVED because its original ACL could not be verified';
+    } else {
+      try {
+        fs.rmSync(base, { recursive: true, force: true });
+      } catch (err) {
+        problem ||= `could not remove the temporary directory (${err instanceof Error ? err.name : 'unknown error'})`;
+      }
     }
     // Reported even when the test itself failed first, with that failure, so the recovery command is never hidden behind it.
     if (problem) throw new Error(failure === undefined ? problem : `${problem}; the test had already failed with: ${failure instanceof Error ? failure.message : String(failure)}`);

@@ -1,0 +1,12 @@
+# Local pre-commit usage through the pre-commit.com framework, as an alternative to "guardian hook install".
+# Put this in .pre-commit-config.yaml. Do not use both: pick one way of running the guard.
+repos:
+  - repo: local
+    hooks:
+      - id: guardian
+        name: guardian (staged changes)
+        entry: guardian guard --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

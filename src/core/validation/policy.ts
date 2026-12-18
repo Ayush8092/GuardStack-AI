@@ -17,7 +17,11 @@ export type DowngradeKind =
   | 'files-excluded'
   | 'profile-changed'
   | 'python-roots-added'
-  | 'outbound-weakened';
+  | 'outbound-weakened'
+  | 'threshold-raised'
+  | 'guard-policy-weakened'
+  | 'maturity-lowered'
+  | 'layers-changed';
 
 export type ConfigDowngrade = {
   kind: DowngradeKind;
@@ -36,8 +40,10 @@ export type PolicyView = {
   profile?: string | undefined;
   pythonRoots?: readonly string[] | undefined;
   strictOutbound?: boolean | undefined;
+  nearDuplicateThreshold?: number | undefined;
   maskPatterns?: readonly { name: string; pattern: string }[] | undefined;
   maskLiterals?: readonly string[] | undefined;
+  maturity?: { layers: readonly { name: string; paths: readonly string[] }[] } | undefined;
 };
 
 export type PolicyResult = {
@@ -124,6 +130,11 @@ export function assessPolicy(input: PolicyInput): PolicyResult {
   const newRoots = now.pythonRoots === undefined || before.pythonRoots === undefined ? [] : [...new Set(now.pythonRoots.map(rootKey))].filter((r) => !hadRoots.has(r));
   if (newRoots.length > 0) downgrades.push({ kind: 'python-roots-added', detail: `pythonRoots added: ${sample(newRoots.map((r) => r || '(project root)'))} (they change how Python imports resolve; review them)` });
 
+  // A higher near-duplicate threshold reports fewer pairs, so near-duplicate findings that vanish with it are not fixes.
+  if (before.nearDuplicateThreshold !== undefined && now.nearDuplicateThreshold !== undefined && now.nearDuplicateThreshold > before.nearDuplicateThreshold) {
+    downgrades.push({ kind: 'threshold-raised', detail: `nearDuplicateThreshold raised from ${before.nearDuplicateThreshold} to ${now.nearDuplicateThreshold} (near-duplicate findings below the new threshold are no longer reported)` });
+  }
+
   // Protection for what leaves the machine: strict mode switched off, or masking rules and literals removed.
   const outbound: string[] = [];
   if (before.strictOutbound === true && now.strictOutbound === false) outbound.push('strictOutbound turned off');
@@ -134,6 +145,11 @@ export function assessPolicy(input: PolicyInput): PolicyResult {
   const literalsLost = (before.maskLiterals ?? []).filter((l) => !literalsNow.has(l));
   if (now.maskLiterals !== undefined && literalsLost.length > 0) outbound.push(`${literalsLost.length} maskLiterals entr${literalsLost.length === 1 ? 'y' : 'ies'} removed`);
   if (outbound.length > 0) downgrades.push({ kind: 'outbound-weakened', detail: `outbound protection weakened: ${outbound.join('; ')}` });
+
+  // Layers decide which imports count as violations: a changed layer list can make existing violations disappear.
+  if (before.maturity && now.maturity && JSON.stringify(before.maturity.layers) !== JSON.stringify(now.maturity.layers)) {
+    downgrades.push({ kind: 'layers-changed', detail: 'maturity.layers changed (they decide which imports count as layer violations; review the change)' });
+  }
 
   const newIgnores = added(now.ignore, before.ignore, (p) => p);
   if (newIgnores.length > 0) downgrades.push({ kind: 'ignore-added', detail: `ignore pattern(s) added: ${sample(newIgnores)}` });
@@ -151,8 +167,10 @@ export function assessPolicy(input: PolicyInput): PolicyResult {
   const disabledRules = new Set<string>(disabled);
   const exceptionMatchers = newExceptions.map((e) => ({ e, matcher: ignore().add(e.path) }));
   const entryMatcher = ignore().add(newEntries);
+  const thresholdRaised = downgrades.some((d) => d.kind === 'threshold-raised');
   const explained = (f: Finding): boolean => {
     if (disabledRules.has(f.rule) || excluded.has(f.file)) return true;
+    if (thresholdRaised && f.rule === 'near-duplicate') return true;
     if (ENTRY_RULES.has(f.rule) && newEntries.length > 0 && entryMatcher.ignores(f.file)) return true;
     // Which files a changed profile or new Python root now covers is not recomputed here: every finding of the rules it
     // can affect that vanished alongside it is kept out of "fixed", the safe side of an unavoidable guess.

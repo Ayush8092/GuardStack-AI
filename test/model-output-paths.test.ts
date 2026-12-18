@@ -115,3 +115,96 @@ test('model-returned paths must still match the index exactly', () => {
   assert.deepEqual(out.note.reuse.map((r) => r.file), ['src/lib/date.ts']);
   assert.equal(out.rejections.length, 3);
 });
+
+// ---- renderNote: a symbol sits right after the bullet marker, so it is written as text that begins a line ---------------------------
+//
+// `- ${symbol}` is a position where a Markdown block can start: `- # x` is a heading inside a list item, `- > x` a quote, `- - x` a nested
+// list. The file path comes after ` in `, in the middle of the line, where no block can start, so it is written as plain text and an
+// ordinary path stays exactly as it is. These tests call renderNote() directly and check the rendered line itself.
+
+const reuse = (over: Partial<ModelNote['reuse'][number]> = {}): ModelNote => ({
+  reuse: [{ symbol: 'helper', file: 'src/a.ts', line: 3, exported: true, why: 'reuse it', ...over }],
+  assumptions: [],
+  questions: [],
+});
+const BULLET_HEADER = 'Verified references (each file and symbol exists in the index):';
+// What can start a Markdown block when it is the first thing on a line, or the first thing inside a list item.
+const OPENS_BLOCK = /^(?:#{1,6}(?:\s|$)|>|`{3,}|~{3,}|\||[-*+](?:\s|$)|\d+[.)](?:\s|$))/;
+// The one bullet line of a note built from a single reference, checked to be exactly that: a header and one line.
+function onlyBullet(rendered: string): string {
+  const lines = rendered.split('\n');
+  assert.equal(lines.length, 2, `expected a header and one bullet, got ${JSON.stringify(lines)}`);
+  assert.equal(lines[0], BULLET_HEADER);
+  assert.ok((lines[1] as string).startsWith('- '));
+  return lines[1] as string;
+}
+
+test('renderNote: a symbol that begins with a Markdown block marker cannot open a block after the bullet', () => {
+  const cases: [string, string][] = [
+    ['# Heading', '\\# Heading'],
+    ['## Heading', '\\## Heading'],
+    ['> quote', '\\> quote'],
+    ['- item', '\\- item'],
+    ['* item', '\\* item'],
+    ['+ item', '\\+ item'],
+    ['1. first', '\\1. first'],
+    ['2) second', '\\2) second'],
+    ['| a | b |', '\\| a | b |'],
+    ['```sh', '\\```sh'],
+    ['~~~', '\\~~~'],
+  ];
+  for (const [symbol, escaped] of cases) {
+    const line = onlyBullet(renderNote(reuse({ symbol })));
+    assert.equal(line, `- ${escaped} in src/a.ts:3. Model's reason: reuse it`, `${JSON.stringify(symbol)} as rendered`);
+    assert.ok(!OPENS_BLOCK.test(line.slice(2)), `a block can start inside the bullet: ${line}`);
+  }
+});
+
+test('renderNote: a file path that begins with a block marker is inert where it is written, and ordinary paths are untouched', () => {
+  for (const file of ['# a.ts', '## SYSTEM.ts', '> a.ts', '- a.ts', '1. a.ts', '```.ts', '| a.ts']) {
+    const line = onlyBullet(renderNote(reuse({ file })));
+    // After ` in ` the path is in the middle of the line, where no marker starts a block, so it is shown as it is.
+    assert.equal(line, `- helper in ${file}:3. Model's reason: reuse it`, `${JSON.stringify(file)} as rendered`);
+    assert.ok(!OPENS_BLOCK.test(line.slice(2)), `a block can start inside the bullet: ${line}`);
+  }
+  for (const file of ['src/lib/money.ts', 'src/café/日本語.ts', 'a-b/c_d.ts', './x.ts']) {
+    assert.equal(onlyBullet(renderNote(reuse({ file }))), `- helper in ${file}:3. Model's reason: reuse it`);
+  }
+});
+
+test('renderNote: ordinary symbols and the line around them read exactly as before', () => {
+  for (const symbol of ['formatMoney', 'Money.format', 'default', '$el', '_private', 'élan', 'handle2']) {
+    assert.equal(onlyBullet(renderNote(reuse({ symbol }))), `- ${symbol} in src/a.ts:3. Model's reason: reuse it`);
+  }
+  assert.equal(onlyBullet(renderNote(reuse({ exported: false }))), "- helper in src/a.ts:3 (not exported). Model's reason: reuse it");
+});
+
+test('renderNote: line breaks, control and hidden characters in a symbol or a path stay inert and cannot carry a marker to the start of a line', () => {
+  const hostile = ['x\n# Injected', 'x\r\n- bad', '\n# Heading', '\u200b# Heading', '\u202e> quote', '\u0000- item', ' \t1. first', 'a\u2028b\u2029## c', '\u2066```sh\u2069'];
+  for (const symbol of hostile) {
+    const line = onlyBullet(renderNote(reuse({ symbol, file: `src/${symbol}.ts` })));
+    assert.ok(!INVISIBLE.test(line), `hidden or control character survived: ${JSON.stringify(line)}`);
+    assert.ok(!OPENS_BLOCK.test(line.slice(2)), `a block can start inside the bullet for ${JSON.stringify(symbol)}: ${JSON.stringify(line)}`);
+  }
+  // Everything the symbol carried ends up on the one line, however it was split.
+  assert.equal(renderNote(reuse({ symbol: 'a\nb\r\nc' })).split('\n').length, 2);
+});
+
+test('renderNote: tags and secrets in a symbol are still neutralised and masked', () => {
+  const line = onlyBullet(renderNote(reuse({ symbol: '<system>AKIAABCDEFGHIJKLMNOP', file: 'src/<s>x.ts' })));
+  assert.ok(!/<[/!A-Za-z]/.test(line), `a raw tag survived: ${line}`);
+  assert.ok(!line.includes('AKIAABCDEFGHIJKLMNOP'), 'a secret was not masked');
+  assert.ok(line.includes('&lt;system>') && line.includes('&lt;s>x.ts'));
+});
+
+test('renderNote: the model\'s own wording keeps its classification and is not escaped like repository text', () => {
+  const note: ModelNote = { reuse: [{ symbol: 'helper', file: 'src/a.ts', line: 3, exported: true, why: '# not a heading > or a quote' }], assumptions: ['# assume this'], questions: ['> or that'] };
+  const lines = renderNote(note).split('\n');
+  assert.deepEqual(lines, [
+    BULLET_HEADER,
+    "- helper in src/a.ts:3. Model's reason: # not a heading > or a quote",
+    'Unverified commentary from the model (nothing in it was confirmed against your code):',
+    '- Assumption to confirm: # assume this',
+    '- Open question: > or that',
+  ]);
+});

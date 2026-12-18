@@ -1,0 +1,1186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Ayush8092/GuardStack-AI/docs/graph.schema.json",
+  "title": "GuardStack architecture graph",
+  "description": "Output of \"guardian graph export\". See docs/graph-schema.md for the meaning of every field and the versioning rules.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schemaVersion",
+    "generator",
+    "repository",
+    "analysis",
+    "options",
+    "metrics",
+    "groups",
+    "nodes",
+    "edges",
+    "moduleEdges",
+    "cycles",
+    "findings",
+    "dead",
+    "duplicates",
+    "complexity",
+    "hotspots"
+  ],
+  "properties": {
+    "schema": {
+      "const": "guardstack.graph"
+    },
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "generator": {
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "required": [
+        "name",
+        "files",
+        "eligibleFiles",
+        "lines",
+        "languages",
+        "workspacePackages"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligibleFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "languages": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "files",
+              "lines"
+            ],
+            "properties": {
+              "files": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "lines": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "workspacePackages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "dir"
+            ],
+            "properties": {
+              "dir": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "required": [
+        "status",
+        "complete",
+        "reasons",
+        "coverage",
+        "unsupportedLanguages",
+        "skipped",
+        "parseIssues",
+        "configProblems",
+        "searchLimits",
+        "unresolvedImports",
+        "unsupportedImports",
+        "notes"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "required": [
+            "eligibleFiles",
+            "indexedFiles",
+            "unindexedFiles"
+          ],
+          "properties": {
+            "eligibleFiles": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "indexedFiles": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unindexedFiles": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "unsupportedLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "reason"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "parseIssues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "status",
+              "errors"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "recovered",
+                  "degraded"
+                ]
+              },
+              "errors": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "limit": {
+                "enum": [
+                  "depth",
+                  "nodes"
+                ]
+              }
+            }
+          }
+        },
+        "configProblems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "searchLimits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unresolvedImports": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unsupportedImports": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "maturity": {
+      "type": "object",
+      "required": [
+        "profile",
+        "mode",
+        "confidence"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "auto",
+            "override"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        }
+      }
+    },
+    "options": {
+      "type": "object",
+      "required": [
+        "includeExternal",
+        "complexityThreshold",
+        "largeFunctionLines",
+        "minFunctionComplexity",
+        "maxItems"
+      ]
+    },
+    "metrics": {
+      "type": "object",
+      "required": [
+        "nodes",
+        "edges",
+        "groups",
+        "cycles",
+        "degree",
+        "layering",
+        "sections"
+      ]
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/group"
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "moduleEdges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "target",
+          "files",
+          "runtime",
+          "kinds"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "runtime": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "inCycle": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "cycles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cycle"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "dead": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/deadItem"
+      }
+    },
+    "duplicates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/duplicateCluster"
+      }
+    },
+    "complexity": {
+      "type": "object",
+      "required": [
+        "metric",
+        "bands",
+        "totals",
+        "functions"
+      ],
+      "properties": {
+        "metric": {
+          "type": "object",
+          "required": [
+            "name",
+            "version",
+            "summary",
+            "counted",
+            "notCounted",
+            "limitations",
+            "languages"
+          ]
+        },
+        "bands": {
+          "type": "array"
+        },
+        "totals": {
+          "type": "object"
+        },
+        "functions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/function"
+          }
+        }
+      }
+    },
+    "hotspots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/hotspot"
+      }
+    }
+  },
+  "$defs": {
+    "group": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "files",
+        "lines",
+        "crossIn",
+        "crossOut",
+        "functions",
+        "duplicateClusters",
+        "deadCandidates",
+        "roles"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "package",
+            "module"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "crossIn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "crossOut": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "functions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxComplexity": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duplicateClusters": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deadCandidates": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "degree",
+        "roles"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "file",
+            "external",
+            "unresolved"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        },
+        "package": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "layer": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exports": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "degree": {
+          "type": "object",
+          "required": [
+            "in",
+            "out"
+          ],
+          "properties": {
+            "in": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "out": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "analysis": {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "ok",
+                "partial",
+                "not-analysed"
+              ]
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        },
+        "complexity": {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "measured",
+                "unavailable"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "functions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mean": {
+              "type": "number"
+            },
+            "over": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "partial": {
+              "type": "boolean"
+            }
+          }
+        },
+        "duplicateClusters": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "findings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": [
+        "id",
+        "source",
+        "target",
+        "kind",
+        "count",
+        "lines",
+        "names",
+        "nameCount",
+        "confidence"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "import",
+            "type-import",
+            "reexport",
+            "require",
+            "dynamic",
+            "unresolved",
+            "external"
+          ]
+        },
+        "via": {
+          "enum": [
+            "import",
+            "type-import",
+            "reexport",
+            "require",
+            "dynamic"
+          ]
+        },
+        "runtime": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "nameCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "layer": {
+          "type": "object",
+          "required": [
+            "from",
+            "to",
+            "direction",
+            "source",
+            "certainty"
+          ],
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "direction": {
+              "enum": [
+                "down",
+                "same",
+                "up"
+              ]
+            },
+            "source": {
+              "enum": [
+                "configured",
+                "inferred"
+              ]
+            },
+            "certainty": {
+              "enum": [
+                "confirmed",
+                "high",
+                "medium",
+                "low",
+                "unknown"
+              ]
+            }
+          }
+        },
+        "crossModule": {
+          "type": "boolean"
+        },
+        "crossPackage": {
+          "type": "boolean"
+        },
+        "inCycle": {
+          "type": "boolean"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "cycle": {
+      "type": "object",
+      "required": [
+        "id",
+        "level",
+        "size",
+        "members",
+        "certainty",
+        "severity"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "level": {
+          "enum": [
+            "file",
+            "module"
+          ]
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "certainty": {
+          "enum": [
+            "confirmed",
+            "high",
+            "medium",
+            "low",
+            "unknown"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "findingId": {
+          "type": "string"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "rule",
+        "severity",
+        "confidence",
+        "certainty",
+        "method",
+        "file",
+        "message",
+        "count",
+        "evidence",
+        "remediation"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "certainty": {
+          "enum": [
+            "confirmed",
+            "high",
+            "medium",
+            "low",
+            "unknown"
+          ]
+        },
+        "method": {
+          "type": "string"
+        },
+        "classification": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remediation": {
+          "type": "string"
+        }
+      }
+    },
+    "deadItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "category",
+        "certainty",
+        "message",
+        "evidence"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "unused-export",
+            "orphan-file",
+            "unreachable-module",
+            "unresolved-import",
+            "unsupported-import",
+            "disconnected-module"
+          ]
+        },
+        "certainty": {
+          "enum": [
+            "confirmed",
+            "high",
+            "medium",
+            "low",
+            "unknown"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findingId": {
+          "type": "string"
+        }
+      }
+    },
+    "duplicateCluster": {
+      "type": "object",
+      "required": [
+        "id",
+        "rule",
+        "detection",
+        "severity",
+        "confidence",
+        "similarity",
+        "similarityMethod",
+        "members",
+        "comparisons",
+        "caveats",
+        "findingId"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "detection": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "similarity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "similarityMethod": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "minItems": 2
+        },
+        "reuse": {
+          "type": "object"
+        },
+        "comparisons": {
+          "type": "array"
+        },
+        "caveats": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findingId": {
+          "type": "string"
+        }
+      }
+    },
+    "function": {
+      "type": "object",
+      "required": [
+        "id",
+        "node",
+        "file",
+        "name",
+        "kind",
+        "line",
+        "end",
+        "lines",
+        "cc",
+        "band",
+        "large",
+        "partial",
+        "certainty",
+        "reasons"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "function",
+            "method",
+            "arrow",
+            "anonymous"
+          ]
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cc": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "band": {
+          "enum": [
+            "simple",
+            "moderate",
+            "high",
+            "very-high"
+          ]
+        },
+        "large": {
+          "type": "boolean"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "certainty": {
+          "enum": [
+            "confirmed",
+            "high",
+            "medium",
+            "low",
+            "unknown"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "hotspot": {
+      "type": "object",
+      "required": [
+        "id",
+        "node",
+        "file",
+        "score",
+        "severity",
+        "certainty",
+        "signals"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "score": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "certainty": {
+          "enum": [
+            "confirmed",
+            "high",
+            "medium",
+            "low",
+            "unknown"
+          ]
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "value",
+              "threshold",
+              "detail"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

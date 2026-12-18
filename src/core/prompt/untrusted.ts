@@ -68,3 +68,57 @@ export const promptText = (value: string): string => markup(scrubRepositoryText(
 
 // For text that begins a line.
 export const promptLine = (value: string): string => promptText(value).replace(LEADING_MARKDOWN, '$1\\$2');
+
+// ---- Assembled prompts ---------------------------------------------------------------------------------------------------------
+//
+// A refined prompt is one multi-line text: headings and bullets written by the tool around entries copied from the repository
+// (which are already written through promptText/promptLine above) and around the developer's own request. Its structure is never
+// recovered from the finished text. A line that looks like `## Constraints` proves nothing: repository text can look like anything.
+// Instead the prompt is built from PromptSections, in which every structural element is a separate field:
+//   title      the heading text. The assembler writes the `## ` itself, so a heading exists only where a section exists.
+//   verbatim   the developer's own request, exactly as the tool received it (the one provenance the caller has confirmed).
+//   blocks     the body, each block either `text` (a plain line) or `item` (one bullet; the assembler writes the `- ` itself, and any
+//              further lines of the item are indented continuations).
+// renderPromptSections writes the sections as they have always been written (the CLI output). protectPrompt writes the same sections
+// for an MCP caller that returns them as data: every title, text line, item and continuation is scrubbed of invisible characters, has
+// a `<` that could open a tag written as `&lt;`, and has a leading Markdown block marker (heading, quote, code fence, table, bullet,
+// numbered item, setext underline, thematic break) escaped, so nothing a gap in a builder lets through can start a heading, list item,
+// quote or fence of its own. Only `verbatim` is left alone. Tool-written text is plain prose, so it reads exactly as before.
+export type PromptBlock = { text: string } | { item: string };
+export type PromptSection = { title: string; verbatim?: string; blocks?: PromptBlock[] };
+
+export const textSection = (title: string, ...lines: string[]): PromptSection => ({ title, blocks: lines.map((text) => ({ text })) });
+export const bulletSection = (title: string, items: string[]): PromptSection => ({ title, blocks: items.map((item) => ({ item })) });
+
+const isItem = (block: PromptBlock): block is { item: string } => 'item' in block;
+
+export function renderPromptSection(section: PromptSection): string {
+  const body = section.verbatim ?? (section.blocks ?? []).map((b) => (isItem(b) ? `- ${b.item}` : b.text)).join('\n');
+  return `## ${section.title}\n${body}`;
+}
+
+export const renderPromptSections = (sections: PromptSection[]): string => sections.map(renderPromptSection).join('\n\n');
+
+// A marker that would start a Markdown block when it begins a line (after optional indentation).
+const LEADING_BLOCK = /^(\s*)([#>*+\-|~`=_]|\d+[.)](?=\s|$))/;
+
+const flatLine = (value: string): string => markup(scrubRepositoryText(value.replace(/\r$/, '').replace(/\t/g, '  ')));
+const blockSafe = (value: string): string => flatLine(value).replace(LEADING_BLOCK, '$1\\$2');
+const oneLine = (value: string): string => blockSafe(value.replace(/\r?\n/g, ' ')).trim();
+
+function protectedBlock(block: PromptBlock): string {
+  if (!isItem(block)) return block.text.split('\n').map(blockSafe).join('\n');
+  const [first = '', ...rest] = block.item.split('\n');
+  return [`- ${blockSafe(first.trimStart())}`, ...rest.map((line) => `  ${blockSafe(line.trimStart())}`)].join('\n');
+}
+
+function protectedSection(section: PromptSection): string {
+  const body = section.verbatim ?? (section.blocks ?? []).map(protectedBlock).join('\n');
+  return `## ${oneLine(section.title)}\n${body}`;
+}
+
+// A string is raw text of unknown provenance: nothing in it is trusted, so every line is escaped, headings included.
+export function protectPrompt(prompt: string | PromptSection[]): string {
+  if (typeof prompt === 'string') return prompt.split('\n').map(blockSafe).join('\n');
+  return prompt.map(protectedSection).join('\n\n');
+}

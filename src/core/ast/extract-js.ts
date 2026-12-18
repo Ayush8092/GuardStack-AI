@@ -1,9 +1,9 @@
 import type { Node } from '@vscode/tree-sitter-wasm';
 import type { ParseInput } from './parser.js';
-import type { DynamicLoad, Extracted, ImportKind, ImportRef, ReExport, Suppression, Sym, UnusedImport } from './types.js';
+import type { DynamicLoad, Extracted, ImportKind, ImportRef, Member, ReExport, Suppression, Sym, UnusedImport } from './types.js';
 import { isBindingIdentifier, patternNames, resetScopeCache, resolvesToModuleBinding } from './scope-js.js';
 import { hasParseError } from './health.js';
-import { structuralHash, bodyHash, codeText, kids, leadingComment, lineOf, oneLine, rangeOf, summarizeNames, text, within, type Range } from './util.js';
+import { blockWindows, fingerprint, localNames, structuralHash, bodyHash, codeText, kids, leadingComment, leadingNotes, lineOf, oneLine, rangeOf, summarizeNames, text, within, type Range } from './util.js';
 
 const COMMENT_RULES: [kind: string, pattern: RegExp][] = [
   ['@ts-ignore', /@ts-ignore\b/],
@@ -74,8 +74,145 @@ const unquote = (node: Node | null | undefined): string => text(node).slice(1, -
 const hasToken = (node: Node, type: string): boolean => node.children.some((c) => c?.type === type);
 const isRequireCall = (node: Node): boolean => node.type === 'call_expression' && text(node.childForFieldName('function')) === 'require';
 
-const structHashOf = (fn: Node | null | undefined): string | undefined =>
-  fn ? structuralHash([fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter'), fn.childForFieldName('body')], isBindingIdentifier) : undefined;
+type Facts = Pick<Sym, 'bodyHash' | 'structHash' | 'params' | 'returns' | 'async' | 'calls' | 'free' | 'tokens' | 'sketch' | 'jsx' | 'forwards' | 'registered' | 'windows' | 'windowsTruncated'>;
+const MAX_PARAMS = 24;
+const MAX_MEMBERS = 64;
+const flat = (node: Node | null | undefined): string => text(node).replace(/^\s*:\s*/, '').replace(/\s+/g, '').slice(0, 40);
+
+// One descriptor per formal parameter (see Sym.params). `plain` is true when every parameter is a bare name (optionally typed, optional
+// or rest): no default value and no destructuring, which are the usual signs that a function adapts its arguments.
+function parameterList(fn: Node): { list: string[]; names: string[]; plain: boolean } {
+  const holder = fn.childForFieldName('parameters');
+  const single = fn.childForFieldName('parameter');
+  const nodes = holder ? kids(holder) : single ? [single] : [];
+  const list: string[] = [];
+  const names: string[] = [];
+  let plain = true;
+  for (const p of nodes) {
+    if (p.type === 'comment') continue;
+    let pattern: Node | null = p;
+    let type = '';
+    let optional = false;
+    let withDefault = false;
+    if (p.type === 'required_parameter' || p.type === 'optional_parameter') {
+      pattern = p.childForFieldName('pattern');
+      type = flat(p.childForFieldName('type'));
+      optional = p.type === 'optional_parameter';
+      withDefault = p.childForFieldName('value') !== null;
+    } else if (p.type === 'assignment_pattern') {
+      pattern = p.childForFieldName('left');
+      withDefault = true;
+    }
+    if (!pattern || pattern.type === 'this') continue;
+    let name: string;
+    if (pattern.type === 'identifier') name = pattern.text;
+    else if (pattern.type === 'rest_pattern') name = `...${text(kids(pattern)[0])}`;
+    else {
+      name = pattern.type === 'object_pattern' ? '{}' : '[]';
+      plain = false;
+    }
+    if (withDefault) plain = false;
+    names.push(name);
+    list.push(`${name}${optional ? '?' : ''}${withDefault ? '=' : ''}${type ? `:${type}` : ''}`);
+  }
+  return { list: list.slice(0, MAX_PARAMS), names, plain: plain && list.length <= MAX_PARAMS };
+}
+
+// An optional call (`load?.(p)`, `ns?.load(p)`) does nothing when its target is nullish: it is a guard, never a plain forward.
+const isOptionalChain = (node: Node | null | undefined): boolean => Boolean(node?.children.some((c: Node | null) => c !== null && (c.type === 'optional_chain' || c.type === '?.')));
+
+// `return g(a, b)` / `await g(a, b)` / an expression-bodied arrow `(a, b) => g(a, b)` as the only statement, where (a, b) are exactly the
+// function's own parameters in order. A bare statement `g(a, b);` (no `return`) is recorded with `discards`, because the wrapper then
+// hands back nothing even when `g` returns a value. Anything else (a literal or default argument, reordering, dropping or adding an
+// argument, a member call, an optional call, explicit type arguments, a second statement, error handling) is an adapter, not a forwarder,
+// and is not recorded.
+function forwardedCall(fn: Node, names: string[], own: string | undefined): { callee: string; discards?: true } | undefined {
+  const body = fn.childForFieldName('body');
+  if (!body || names.length === 0) return undefined;
+  let expr: Node | undefined;
+  let discards = false;
+  if (body.type === 'statement_block') {
+    const statements = kids(body).filter((c) => c.type !== 'comment');
+    if (statements.length !== 1) return undefined;
+    const only = statements[0];
+    if (only.type !== 'return_statement' && only.type !== 'expression_statement') return undefined;
+    discards = only.type === 'expression_statement';
+    expr = kids(only).filter((c) => c.type !== 'comment')[0];
+  } else {
+    expr = body;
+  }
+  while (expr && (expr.type === 'parenthesized_expression' || expr.type === 'await_expression')) expr = kids(expr).filter((c) => c.type !== 'comment')[0];
+  if (expr?.type !== 'call_expression') return undefined;
+  const callee = expr.childForFieldName('function');
+  if (expr.childForFieldName('type_arguments')) return undefined;
+  if (isOptionalChain(expr) || isOptionalChain(callee)) return undefined;
+  // `ns.fn(a, b)` is recorded as 'ns.fn' (one level only, both plain identifiers): the analysis keeps it only when `ns` is a namespace import.
+  let calleeName: string | undefined;
+  if (callee?.type === 'identifier') calleeName = callee.text;
+  else if (callee?.type === 'member_expression' && callee.childForFieldName('object')?.type === 'identifier' && callee.childForFieldName('property')?.type === 'property_identifier') calleeName = `${text(callee.childForFieldName('object'))}.${text(callee.childForFieldName('property'))}`;
+  if (!calleeName || calleeName === own) return undefined;
+  const args = kids(expr.childForFieldName('arguments')).filter((c) => c.type !== 'comment');
+  const sent = args.map((a) => (a.type === 'identifier' ? a.text : a.type === 'spread_element' ? `...${text(kids(a)[0])}` : ''));
+  return sent.length === names.length && sent.every((a, i) => a === names[i]) ? { callee: calleeName, ...(discards ? { discards: true as const } : {}) } : undefined;
+}
+
+// Hashes, parameters, called and free names, similarity sketch and forwarding shape of one function-like node.
+function functionFacts(fn: Node | null | undefined, own?: string): Facts {
+  if (!fn) return {};
+  const body = fn.childForFieldName('body');
+  const print = fingerprint([fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter'), body], isBindingIdentifier);
+  const facts: Facts = {};
+  const hash = bodyHash(body);
+  if (hash) facts.bodyHash = hash;
+  if (!print) return facts;
+  if (print.structHash) facts.structHash = print.structHash;
+  const { list, names, plain } = parameterList(fn);
+  facts.params = list;
+  const returns = flat(fn.childForFieldName('return_type'));
+  if (returns) facts.returns = returns;
+  if (hasToken(fn, 'async')) facts.async = true;
+  if (print.calls.length > 0) facts.calls = print.calls;
+  if (print.free.length > 0) facts.free = print.free;
+  facts.tokens = print.tokens;
+  if (print.sketch) facts.sketch = print.sketch;
+  if (print.jsx) facts.jsx = true;
+  if (!print.jsx && body?.type === 'statement_block') {
+    const { windows, truncated } = blockWindows(kids(body), isBindingIdentifier, localNames([fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter'), body], isBindingIdentifier));
+    if (windows.length > 0) facts.windows = windows;
+    if (truncated) facts.windowsTruncated = true;
+  }
+  const forwarded = plain ? forwardedCall(fn, names, own) : undefined;
+  if (forwarded) facts.forwards = forwarded;
+  return facts;
+}
+
+// Methods that carry a body (constructors and accessors are left out: they are conventions, not reusable behaviour).
+function classMembers(cls: Node): Member[] {
+  const out: Member[] = [];
+  for (const m of kids(cls.childForFieldName('body'))) {
+    if (m.type !== 'method_definition' || !m.childForFieldName('body')) continue;
+    const name = text(m.childForFieldName('name'));
+    if (!name || name === 'constructor' || hasToken(m, 'get') || hasToken(m, 'set')) continue;
+    const facts = functionFacts(m, name);
+    if (kids(m).some((c) => c.type === 'decorator')) facts.registered = true;
+    if (facts.tokens === undefined && facts.bodyHash === undefined) continue;
+    out.push({ name, line: lineOf(m), ...facts });
+    if (out.length >= MAX_MEMBERS) break;
+  }
+  return out;
+}
+
+function classFacts(cls: Node): Pick<Sym, 'bodyHash' | 'structHash' | 'members'> {
+  const body = cls.childForFieldName('body');
+  const facts: Pick<Sym, 'bodyHash' | 'structHash' | 'members'> = {};
+  const hash = bodyHash(body);
+  if (hash) facts.bodyHash = hash;
+  const struct = structuralHash([body], isBindingIdentifier);
+  if (struct) facts.structHash = struct;
+  const members = classMembers(cls);
+  if (members.length > 0) facts.members = members;
+  return facts;
+}
 
 function head(node: Node, source: string): string {
   const body = node.childForFieldName('body');
@@ -99,9 +236,11 @@ function insideFunction(node: Node): boolean {
 function declare(node: Node, source: string, mode: ExportMode): Sym[] {
   const line = lineOf(node);
   const doc = leadingComment(node);
+  const notes = leadingNotes(node);
   const make = (sym: Omit<Sym, 'line' | 'exportName'>): Sym => ({
     ...sym,
     ...(doc ? { doc } : {}),
+    ...(notes ? { notes } : {}),
     ...(hasParseError(node) ? { partial: true as const } : {}),
     line,
     exportName: mode === 'default' ? 'default' : mode ? sym.name : undefined,
@@ -115,8 +254,7 @@ function declare(node: Node, source: string, mode: ExportMode): Sym[] {
           name: text(node.childForFieldName('name')) || 'default',
           kind: 'function',
           signature: head(node, source),
-          bodyHash: bodyHash(node.childForFieldName('body')),
-          structHash: structHashOf(node),
+          ...functionFacts(node, text(node.childForFieldName('name'))),
         }),
       ];
 
@@ -129,6 +267,7 @@ function declare(node: Node, source: string, mode: ExportMode): Sym[] {
           name: text(node.childForFieldName('name')) || 'default',
           kind: 'class',
           signature: methods.length ? `${signature} { ${summarizeNames(methods)} }` : signature,
+          ...classFacts(node),
         }),
       ];
     }
@@ -153,8 +292,7 @@ function declare(node: Node, source: string, mode: ExportMode): Sym[] {
                 name: nameNode.text,
                 kind: 'function',
                 signature: oneLine(`${keyword} ${nameNode.text} = ${head(value, source)}`),
-                bodyHash: bodyHash(value.childForFieldName('body')),
-                structHash: structHashOf(value),
+                ...functionFacts(value, nameNode.text),
               })
             : make({
                 name: nameNode.text,
@@ -432,11 +570,10 @@ export function extractJs({ root, source, lang, query }: ParseInput): Extracted 
           line,
           signature: oneLine(`${name} = ${head(value, source)}`),
           exportName: name,
-          bodyHash: bodyHash(value.childForFieldName('body')),
-          structHash: structHashOf(value),
+          ...functionFacts(value, name),
         });
       } else if (value.type === 'class') {
-        symbols.push({ name, kind: 'class', line, signature: head(value, source), exportName: name });
+        symbols.push({ name, kind: 'class', line, signature: head(value, source), exportName: name, ...classFacts(value) });
       } else {
         symbols.push({ name, kind: 'const', line, signature: `exports.${name}`, exportName: name });
       }
@@ -461,7 +598,7 @@ export function extractJs({ root, source, lang, query }: ParseInput): Extracted 
           line: lineOf(member),
           signature: oneLine(`${name}${text(member.childForFieldName('parameters'))}`),
           exportName: name,
-          bodyHash: bodyHash(member.childForFieldName('body')),
+          ...functionFacts(member, name),
         });
       }
     }
@@ -524,6 +661,10 @@ export function extractJs({ root, source, lang, query }: ParseInput): Extracted 
 
   const skipRanges = [...bindings.map((b) => b.skip), ...reexportFromRanges];
   const unusedImports = resolveReferences(root, bindings, skipRanges, exportListRanges);
+  for (const binding of bindings) {
+    const list = binding.ref.bindings ?? (binding.ref.bindings = []);
+    if (list.length < 256 && !list.some((b) => b.local === binding.local && b.imported === binding.imported)) list.push({ local: binding.local, imported: binding.imported });
+  }
 
   const suppressions: Suppression[] = [];
   const hasTypes = lang !== 'javascript';

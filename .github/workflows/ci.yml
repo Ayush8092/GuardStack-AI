@@ -49,7 +49,8 @@ jobs:
       - run: node bin/cli.js doctor
       - run: npm test
 
-      # Temporary diagnostic: inspect Windows machine-state directory permissions
+      # Diagnostic output only (it asserts nothing, and the ACL rules themselves are tested by the "real Windows" tests the evidence gate requires):
+      # the permissions of the Windows machine-state directory, kept so a failure of those tests can be read from the log.
       - name: Diagnose Windows state directory ACL
         if: runner.os == 'Windows' && always()
         shell: powershell
@@ -70,15 +71,17 @@ jobs:
           }
 
 
-      # The Windows-only tests (process-tree termination, ACL checks) are skipped everywhere else and a skipped test is reported as a
-      # pass. This step runs them again on Windows and fails unless each required one actually ran and passed; the TAP output is kept
-      # as the evidence.
-      - name: Windows evidence (process tree, ACLs) must run, not skip
+      # The Windows-only tests (process-tree termination, ACL checks), the lock-owner link tests (a real symlink and a real hard link as the
+      # owner record), the junction tests (.guardian and the integrations state as a junction), the removal-race tests that replace the POSIX pin
+      # tests, the ACL/reparse-point tests (test/windows-acl-reparse.test.ts), the positive ACL test (test/integration-audit.test.ts), the ACL fallback test of the SQLite cache (test/cache-state-dir-windows-acl.test.ts), the ACL inheritance test (test/windows-acl-inheritance.test.ts) and the NTFS tunneling test (GUARDSTACK_WINDOWS_SLOW=1, 16 s) are skipped when they cannot run and a skipped test is reported as a pass. This step runs them again on Windows and fails
+      # unless each required one ran exactly once and passed; the TAP output is kept as the evidence. The step name must keep the prefix
+      # "Windows evidence": scripts/assert-ci-success.mjs (the publish gate) finds the step by it.
+      - name: Windows evidence (process tree, ACLs, links, junctions, removal races) must run, not skip
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set +e
-          node --import tsx --test --test-reporter=tap test/process-safety-windows.test.ts test/cache-key-windows.test.ts > "$RUNNER_TEMP/windows-evidence.tap" 2>&1
+          GUARDSTACK_WINDOWS_SLOW=1 node --import tsx --test --test-reporter=tap test/process-safety-windows.test.ts test/cache-key-windows.test.ts test/lock-owner-bounded-read.test.ts test/state-dir-junction.test.ts test/integrations-state-dir-link.test.ts test/integrations-log-read-retry.test.ts test/safe-file-remove-windows-native.test.ts test/safe-file-windows-identity.test.ts test/windows-acl-reparse.test.ts test/integration-audit.test.ts test/cache-state-dir-windows-acl.test.ts test/windows-acl-inheritance.test.ts > "$RUNNER_TEMP/windows-evidence.tap" 2>&1
           test_status=$?
           echo "=== Windows evidence TAP output ==="
           cat "$RUNNER_TEMP/windows-evidence.tap"

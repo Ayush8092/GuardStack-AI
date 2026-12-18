@@ -7,6 +7,7 @@ import { estimateTokens, tokensFromBytes } from '../../utils/tokens.js';
 import type { Graph } from '../ast/analysis.js';
 import type { Project } from '../ast/indexer.js';
 import type { FileInfo } from '../ast/types.js';
+import { isTest } from '../ast/analysis.js';
 import { complete } from '../llm/provider.js';
 import { describePolicy, type Policy } from '../llm/policy.js';
 import { maskSecrets } from '../security/masker.js';
@@ -14,14 +15,26 @@ import { OutboundBlocked, prepareOutbound, strictFromEnv, type Outbound } from '
 import { describeRejections, isEmptyNote, renderNote, validateModelAnswer } from './model-output.js';
 import { describeSymbol, isDayOne } from './compressor.js';
 import { extractCriteria } from './criteria.js';
+import { extractOffLimits } from './off-limits.js';
 import { DAY_ONE_RULES, constraints } from './guidelines.js';
 import { retrieve } from './relevance.js';
-import { layoutLine, neutralizeTags, promptLine, promptText, REPOSITORY_DATA_RULE, symbolLine } from './untrusted.js';
+import { makeAccount, type TokenAccount } from '../context/account.js';
+import { projectUsage } from '../context/project-usage.js';
+import { buildPlan, planSections, type RefinementPlan } from '../context/refine-sections.js';
+import { retrieveRanked, type RankedSymbol } from '../context/ranking.js';
+import { coverageWarnings, indexCoverage, type IndexCoverage } from '../context/report.js';
+import { rulesOf } from '../context/compress.js';
+import { maturityData } from '../maturity/guidance.js';
+import type { ActiveMaturity } from '../maturity/types.js';
+import { bulletSection, layoutLine, neutralizeTags, promptLine, promptText, renderPromptSections, REPOSITORY_DATA_RULE, symbolLine, textSection, type PromptSection } from './untrusted.js';
 
 export type LlmMode = 'used' | 'dry-run' | 'local' | 'unavailable';
 
 export type Refined = {
   text: string;
+  // The same prompt as structure (before secrets are masked): the tool's own headings, bullets and text lines, and the developer's request.
+  // `text` is these sections written out; a caller that returns the prompt as data protects the sections, not the text (protectPrompt).
+  sections: PromptSection[];
   mode: LlmMode;
   policy: Policy;
   provider: string | null;
@@ -36,12 +49,22 @@ export type Refined = {
   sentTokens: number;
   payloadTruncated: boolean;
   payload?: Outbound;
+  // Structured form of the same refinement, with an estimated token account. Built from the index only.
+  plan: RefinementPlan | null;
+  tokens: TokenAccount;
+  index: IndexCoverage;
+  warnings: string[];
+  // The workspace maturity profile that shaped the constraints (null when the caller did not supply one).
+  maturity: ReturnType<typeof maturityData> | null;
   // Why an external answer was not used (blocked by strict mode, or failed validation), and how many references it invented.
   modelIssue?: string;
   rejectedReferences: number;
 };
 
 export const MAX_PROMPT_CHARS = 8000;
+// The heading above the developer's own request in a refined prompt (the request follows it verbatim, secrets masked).
+export const TASK_TITLE = 'Task (your request, unchanged)';
+export const TASK_HEADING = `## ${TASK_TITLE}`;
 const MAX_EXTERNAL_REQUEST_CHARS = 6000;
 
 const SYSTEM_PROMPT = [
@@ -86,7 +109,9 @@ function externalMessage(request: string, criteria: string[], reuse: string[], p
   ].join('\n');
 }
 
-type Options = { dryRun?: boolean; signal?: AbortSignal };
+// `maturity` carries the active profile and its guidance lines (see core/maturity/guidance.ts). They stay local: they are not part of the
+// external payload.
+type Options = { dryRun?: boolean; signal?: AbortSignal; maturity?: { active: ActiveMaturity; lines: string[] } };
 
 export async function refinePrompt(ctx: Ctx, project: Project, graph: Graph, input: string, policy: Policy, options: Options = {}): Promise<Refined> {
   const trimmed = input.trim();
@@ -94,13 +119,26 @@ export async function refinePrompt(ctx: Ctx, project: Project, graph: Graph, inp
 
   const request = maskSecrets(trimmed);
   const criteria = extractCriteria(request.text);
-  const day1 = isDayOne(project.files);
-  const retrieval = day1 ? null : retrieve(project.files, graph, request.text, 8);
+  // A profile that is not bootstrap (detected or set) means the workspace is not treated as a day-one project, however few files it has.
+  const day1 = options.maturity && options.maturity.active.profile !== 'bootstrap' ? false : isDayOne(project.files);
+  const usage = projectUsage(project, ctx.config.pythonRoots);
+  // A day-one workspace gets the new-project guidance, but an existing function that matches the request strongly is still offered for
+  // reuse (as `find` does). With no strong match the result is dropped, so a day-one workspace never gets a "no confident match" notice.
+  const ranked = retrieveRanked(project.files, graph, usage, request.text, 8);
+  const retrieval = day1 && !ranked.confident ? null : ranked;
   const matches = retrieval?.symbols ?? [];
   const strong = matches.filter((m) => m.strength === 'strong');
   const weak = matches.filter((m) => m.strength === 'weak');
-  const why = (m: (typeof matches)[number]): string => `${m.internal ? ' [not exported yet: export it to reuse]' : ''} (why: ${promptText(m.reasons.slice(0, 3).join('; '))})`;
-  const describe = (m: (typeof matches)[number]): string => `${describeSymbol(m.file, m.sym.signature, m.sym.exportName)}${why(m)}`;
+  const why = (m: RankedSymbol): string => `${m.internal ? ' [not exported yet: export it to reuse]' : ''} (why: ${promptText(m.reasons.slice(0, 4).join('; '))})`;
+  // The entry line stays one line; what the code's own comments say about using it, and who calls it, follows indented.
+  const describe = (m: RankedSymbol): string => {
+    const extra = [
+      ...(m.sym.doc ? [`  doc: ${promptText(m.sym.doc)}`] : []),
+      ...rulesOf({ doc: m.sym.doc, notes: m.sym.notes ?? [] }).filter((r) => r !== m.sym.doc).map((r) => `  rule: ${promptText(r)}`),
+      ...(m.callers.length > 0 ? [`  used by: ${m.callers.slice(0, 3).map((c) => promptText(c.file)).join('; ')}${m.callers.length > 3 ? ` (+${m.callers.length - 3} more)` : ''}`] : []),
+    ];
+    return [`${describeSymbol(m.file, m.sym.signature, m.sym.exportName)}${why(m)}`, ...extra].join('\n');
+  };
   const reuse = strong.map(describe);
   const possible = weak.map(describe);
   const noConfidentMatch = retrieval !== null && !retrieval.confident;
@@ -159,26 +197,44 @@ export async function refinePrompt(ctx: Ctx, project: Project, graph: Graph, inp
   }
 
   // The tool's own instructions. When repository entries appear above, one more rule says what they are.
-  const rules = [...(day1 ? DAY_ONE_RULES : constraints(project.files)), ...(reuse.length + possible.length + related.length > 0 ? [REPOSITORY_DATA_RULE] : [])];
-  const sections = [`## Task (your request, unchanged)\n${request.text}`];
-  if (criteria.length > 0) sections.push(`## Acceptance criteria (check each before finishing)\n${criteria.map((c) => `- ${c}`).join('\n')}`);
-  if (reuse.length > 0) sections.push(`## Reuse existing code\n${reuse.map((r) => `- ${r}`).join('\n')}`);
-  if (possible.length > 0) sections.push(`## Possibly related (weak match, check before reusing)\n${possible.map((r) => `- ${r}`).join('\n')}`);
-  if (noConfidentMatch) sections.push('## No confident match\nNothing in the indexed code matches this request strongly. Search the project yourself before writing new code, and do not assume a helper exists.');
-  if (related.length > 0) sections.push(`## Related modules\n${related.map((r) => `- ${r}`).join('\n')}`);
-  if (note) sections.push(`## Scope notes (${provider})\n${note}`);
-  sections.push(`## Constraints\n${rules.map((r) => `- ${r}`).join('\n')}`);
+  const plan = retrieval ? buildPlan(project.files.filter((f) => !isTest(f.path)), graph, usage, retrieval, project.files, extractOffLimits(request.text, project.files.map((f) => f.path))) : null;
+  const maturityLines = options.maturity ? (day1 ? options.maturity.lines.slice(0, 1).concat(options.maturity.lines.slice(5)) : options.maturity.lines) : [];
+  const rules = [...(day1 ? DAY_ONE_RULES : constraints(project.files)), ...maturityLines, ...(reuse.length + possible.length + related.length > 0 || plan !== null ? [REPOSITORY_DATA_RULE] : [])];
+  // The prompt is assembled from sections, not from finished text: each heading, bullet and line is written by the tool, and the developer's
+  // request is the only verbatim part. The scope note is the model's reply as renderNote wrote it, one line per entry: a line that starts with
+  // "- " is one of its bullets, and its text cannot contain a line break of its own.
+  const sections: PromptSection[] = [{ title: TASK_TITLE, verbatim: request.text }];
+  if (criteria.length > 0) sections.push(bulletSection('Acceptance criteria (check each before finishing)', criteria));
+  if (reuse.length > 0) sections.push(bulletSection('Reuse existing code', reuse));
+  if (possible.length > 0) sections.push(bulletSection('Possibly related (weak match, check before reusing)', possible));
+  if (noConfidentMatch) sections.push(textSection('No confident match', 'Nothing in the indexed code matches this request strongly. Search the project yourself before writing new code, and do not assume a helper exists.'));
+  if (related.length > 0) sections.push(bulletSection('Related modules', related));
+  if (plan) sections.push(...planSections(plan, { partialIndex: !project.complete, criteria: criteria.length }));
+  if (note) sections.push({ title: `Scope notes (${provider})`, blocks: note.split('\n').map((line) => (line.startsWith('- ') ? { item: line.slice(2) } : { text: line })) });
+  sections.push(bulletSection('Constraints', rules));
 
-  const final = maskSecrets(sections.join('\n\n'));
+  const final = maskSecrets(renderPromptSections(sections));
   redactions += final.count;
 
-  const matchedFiles = new Set(matches.map((m) => m.file));
+  const byPath = new Map(project.files.map((f) => [f.path, f]));
+  const matchedFiles = new Set([...matches.map((m) => m.file), ...(plan?.filesRead ?? []).flatMap((p) => byPath.get(p) ?? [])]);
   const baselineTokens = estimateTokens(request.text) + tokensFromBytes([...matchedFiles].reduce((total, f) => total + f.bytes, 0));
   const sentTokens = estimateTokens(final.text);
+  const tokens = makeAccount({
+    originalTokens: baselineTokens,
+    scopeTokens: tokensFromBytes(project.files.reduce((total, f) => total + f.bytes, 0)),
+    compressedTokens: sentTokens,
+    duplicateTokensRemoved: 0,
+    trimmedTokens: 0,
+    omittedTokens: 0,
+    finalTokens: sentTokens,
+    budgetTokens: null,
+  });
   if (mode !== 'dry-run') recordUsage(ctx.db, 'optimize_prompt', baselineTokens, sentTokens);
 
   return {
     text: final.text,
+    sections,
     mode,
     policy,
     provider,
@@ -194,6 +250,11 @@ export async function refinePrompt(ctx: Ctx, project: Project, graph: Graph, inp
     payload,
     modelIssue,
     rejectedReferences,
+    plan,
+    tokens,
+    index: indexCoverage(project),
+    warnings: coverageWarnings(project),
+    maturity: options.maturity ? maturityData(options.maturity.active) : null,
   };
 }
 

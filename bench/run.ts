@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { analyzeProject } from '../src/core/ast/analysis.js';
 import { indexProject } from '../src/core/ast/indexer.js';
+import { findReusable } from '../src/core/prompt/find.js';
 import { retrieve } from '../src/core/prompt/relevance.js';
 import { validateProject } from '../src/core/validation/delta.js';
 import { createContext } from '../src/context.js';
@@ -94,7 +95,7 @@ const results: Record<string, unknown> = {
   runs,
 };
 
-const samples = { cold: [] as number[], warm: [] as number[], analyze: [] as number[], retrieval: [] as number[], validate: [] as number[] };
+const samples = { cold: [] as number[], warm: [] as number[], analyze: [] as number[], retrieval: [] as number[], find: [] as number[], findRepeat: [] as number[], incremental: [] as number[], validate: [] as number[] };
 const queries = ['format a date', 'parse the configuration file', 'validate user input', 'send an http request', 'cache the result'];
 
 for (let run = 0; run < runs; run++) {
@@ -106,6 +107,11 @@ for (let run = 0; run < runs; run++) {
     const warm = await time(() => indexProject(ctx));
     const analysis = await time(() => analyzeProject(project, ctx.config));
     const retrieval = await time(() => queries.map((q) => retrieve(project.files, analysis.value.graph, q)));
+    // find_reusable on the same index: the first pass of the queries, then the same queries again (repeated queries).
+    const first = await time(() => queries.map((q) => findReusable(project, analysis.value.graph, q)));
+    const again = await time(() => queries.map((q) => findReusable(project, analysis.value.graph, q)));
+    samples.find.push(first.ms / queries.length);
+    samples.findRepeat.push(again.ms / queries.length);
     samples.cold.push(cold.ms);
     samples.warm.push(warm.ms);
     samples.analyze.push(analysis.ms);
@@ -120,7 +126,10 @@ for (let run = 0; run < runs; run++) {
     if (fs.existsSync(path.join(work, '.git'))) {
       const touched = project.files.slice(0, Math.min(25, project.files.length)).map((f) => f.path);
       for (const [i, p] of touched.entries()) fs.appendFileSync(path.join(work, p), `\nexport const benchTouched${i} = ${i};\n`);
-      const reindexed = await indexProject(ctx);
+      // Incremental indexing: 25 changed files re-read, every other file served from the cache.
+      const incremental = await time(() => indexProject(ctx));
+      samples.incremental.push(incremental.ms);
+      const reindexed = incremental.value;
       const validation = await time(() => validateProject(ctx, reindexed));
       samples.validate.push(validation.ms);
       if (run === 0) {
@@ -138,6 +147,9 @@ results.indexCold = spread(samples.cold);
 results.indexWarm = spread(samples.warm);
 results.analyze = spread(samples.analyze);
 results.retrievalPerQuery = `${Math.round(median(samples.retrieval) * 10) / 10} ms`;
+results.findReusablePerQuery = `${Math.round(median(samples.find) * 10) / 10} ms`;
+results.findReusableRepeatedPerQuery = `${Math.round(median(samples.findRepeat) * 10) / 10} ms`;
+if (samples.incremental.length > 0) results.indexIncremental25Changed = spread(samples.incremental);
 if (samples.validate.length > 0) results.validate25Changed = spread(samples.validate);
 results.startRssMB = startRssMB;
 results.peakRssMB = peakRssMB();

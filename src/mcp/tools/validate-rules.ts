@@ -29,8 +29,8 @@ export function registerValidateRules(server: McpServer, ctx: Ctx): void {
       reply(async () => {
         const project = await indexShared(ctx, extra.signal);
         const scopes = (paths ?? []).map((p) => toRelative(ctx.root, resolveInside(ctx.root, p))).filter(Boolean);
-        const { validation } = await validateProject(ctx, project, { base, signal: extra.signal });
-        const body = renderValidation(validation, { includeExisting: include_existing, scopes });
+        const { validation } = await validateProject(ctx, project, { base, signal: extra.signal, maturity: true });
+        const body = renderValidation(validation, { includeExisting: include_existing, scopes, untrusted: true });
         const notes = indexNotes(project, ctx);
         return notes.length > 0 ? `${body}\n\n${notes.join(' ')}` : body;
       }),

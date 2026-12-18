@@ -22,3 +22,6 @@ export function describeTokens(report: TokenReport): string {
   const pct = Math.round((1 - sent / baseline) * 100);
   return `~${sent} estimated tokens instead of ~${baseline} for reading the ${files} in full (${pct}% fewer).${cut}`;
 }
+
+// Plain-language reminder used next to every figure: the numbers above are never tokenizer counts or provider usage.
+export const TOKEN_ESTIMATE_NOTE = 'Token figures are estimates (about four bytes per token), not tokenizer counts and not provider-reported usage.';

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, afterEach, mock, test } from 'node:test';
 import { UnsafeFileError, appendToRegularFile, createFileExclusive } from '../src/core/security/safe-file.js';
 import { loadMachineKey } from '../src/db/cache-key.js';
+import { checkWindowsAcls, currentUserSid, readSddls } from '../src/db/windows-acl.js';
 
 // Regression tests from the final integration audit. They import only the modules under test, so they run without the
 // native and third-party dependencies.
@@ -93,4 +95,61 @@ test('a key directory next to the workspace is accepted (the check is not over-b
   process.env.GUARDIAN_STATE_HOME = state;
   const key = loadMachineKey(workspace);
   assert.ok(key && key.length === 32);
+});
+
+// The positive counterpart of the real-ACL rejection tests (cache-key-windows.test.ts, windows-acl-reparse.test.ts): on Windows the POSIX test above is
+// skipped, so nothing else proves that a legitimate private key directory beside the workspace is ACCEPTED by the real ACL check (not stubbed). It uses
+// the real icacls.exe and the production checkWindowsAcls(); if the ACL cannot be set or read, it FAILS with the tool's own message instead of skipping.
+// REQUIRED by the Windows evidence gate (REQUIRED_WINDOWS_ACL_POSITIVE in scripts/assert-windows-evidence.mjs, 1 of the 45 tests; see docs/QUALITY-AND-VERIFICATION.md): a skip fails the gate. Keep backslashes and '#' out of the name: the TAP reporter escapes them.
+const real = process.platform === 'win32' ? false : 'these tests use the Windows ACL tools';
+const icacls = (...args: string[]): void => {
+  try {
+    execFileSync('icacls.exe', args, { stdio: 'pipe', windowsHide: true });
+  } catch (err) {
+    const e = err as { message?: string; stdout?: Buffer; stderr?: Buffer };
+    const output = `${e.stdout?.toString('utf8') ?? ''} ${e.stderr?.toString('utf8') ?? ''}`.trim().replace(/\s+/g, ' ').slice(0, 500);
+    assert.fail(`icacls.exe ${args.map((a) => (a === args[0] ? '<state directory>' : a)).join(' ')} failed: ${e.message?.split('\n')[0] ?? err}${output ? `; output: ${output}` : ''}`);
+  }
+};
+
+test('real Windows: a private key directory next to the workspace is accepted and the key is written there, not in the workspace', { skip: real }, (t) => {
+  const workspace = fresh();
+  const state = path.join(base, `state-${counter++}`);
+  const userSid = currentUserSid();
+  const trusted = [userSid, 'S-1-5-18', 'S-1-5-32-544'];
+  try {
+    process.env.GUARDIAN_STATE_HOME = state;
+    fs.mkdirSync(state);
+    // Private to the current user, SYSTEM and Administrators only; nothing inherited from %TEMP%, nothing granted to Everyone, Users or Authenticated Users.
+    icacls(state, '/inheritance:r', '/grant:r', `*${userSid}:(OI)(CI)F`, '/grant:r', '*S-1-5-18:(OI)(CI)F', '/grant:r', '*S-1-5-32-544:(OI)(CI)F');
+
+    // The ACL as it is now, read back from the real directory: protected (no inheritance) and no allow entry for anybody else.
+    const [sddl] = readSddls([state]);
+    t.diagnostic(`ACL of the sibling state directory (SDDL): ${sddl}`);
+    assert.match(sddl, /D:[A-Z]*P/, `inheritance must be removed (a protected DACL); SDDL: ${sddl}`);
+    const dacl = sddl.slice(sddl.indexOf('D:'));
+    const trustees = [...dacl.matchAll(/\(([^()]*)\)/g)].map((m) => m[1].split(';')).filter((f) => ['A', 'OA', 'XA', 'ZA'].includes(f[0]) && !/IO/.test(f[1])).map((f) => f[5]);
+    // SDDL writes the built-in Administrator account (RID 500) as LA, which production resolves the same way.
+    const known = new Set([...trusted, 'SY', 'BA', ...(userSid.endsWith('-500') ? ['LA'] : [])]);
+    assert.ok(trustees.length > 0, `the directory has no allow entry at all; SDDL: ${sddl}`);
+    for (const trustee of trustees) assert.ok(known.has(trustee), `untrusted principal ${trustee} has an allow entry; SDDL: ${sddl}`);
+    for (const wide of ['WD', 'BU', 'AU', 'IU', 'S-1-1-0', 'S-1-5-32-545', 'S-1-5-11']) assert.ok(!trustees.includes(wide), `${wide} must not have an allow entry; SDDL: ${sddl}`);
+
+    // The production check, not a stub, accepts it.
+    assert.equal(checkWindowsAcls([{ path: state, what: 'the key directory' }]), null, 'the real ACL check must accept this directory');
+
+    const key = loadMachineKey(workspace);
+    assert.ok(key && key.length === 32, 'a 32-byte key must be returned for a private directory next to the workspace');
+    const keyFile = path.join(state, 'cache-key');
+    assert.ok(fs.existsSync(keyFile), 'the key file must be in the sibling state directory');
+    assert.equal(checkWindowsAcls([{ path: keyFile, what: 'cache-key' }]), null, 'and the key file that was created there must pass the real ACL check too');
+    const inWorkspace = fs.readdirSync(workspace, { recursive: true }).map(String).filter((entry) => path.basename(entry) === 'cache-key');
+    assert.deepEqual(inWorkspace, [], 'no key file may be written inside the workspace');
+    t.diagnostic('key created outside the workspace: true');
+  } finally {
+    if (savedState === undefined) delete process.env.GUARDIAN_STATE_HOME;
+    else process.env.GUARDIAN_STATE_HOME = savedState;
+    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
 });

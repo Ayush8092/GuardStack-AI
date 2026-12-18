@@ -34,6 +34,19 @@ for (const group of SYNONYM_GROUPS) {
   for (const word of group) SYNONYMS.set(word, new Set(group.filter((w) => w !== word)));
 }
 
+// Operation concepts. A request such as "add two numbers" names an operation in plain words that the implementation names differently
+// (`sum`, `plus`, `total`). `add` is a stop word on its own (it opens "add a button"), so the concept applies ONLY when the request also
+// names an operand ("numbers", "values", "integers", "two", "both") that makes it arithmetic. Without an operand word nothing is added,
+// which is what keeps "add a user" from returning `sum`. Each expansion is a related-word match (0.6), never an exact one, so it is a
+// weak-to-moderate signal that still has to clear the noise floor.
+const OPERAND_WORDS = /\b(numbers?|numeric|integers?|ints?|floats?|operands?|values?|two|both|pair)\b/i;
+const OPERATION_CONCEPTS: { trigger: RegExp; text: string; related: string[] }[] = [
+  { trigger: /\b(add|adds|adding|addition|sum|sums|summ?ing|plus|total|totals)\b/i, text: 'sum', related: ['add', 'plus', 'total', 'addition', 'sum'] },
+  { trigger: /\b(multiply|multiplies|multiplying|product|times)\b/i, text: 'multiply', related: ['mul', 'mult', 'product', 'times', 'multiply'] },
+  { trigger: /\b(subtract|subtracts|subtracting|minus|difference)\b/i, text: 'subtract', related: ['sub', 'minus', 'diff', 'difference', 'subtract'] },
+  { trigger: /\b(average|mean|avg)\b/i, text: 'average', related: ['avg', 'mean', 'average'] },
+];
+
 export type QueryTerm = { text: string; stem: string; weight: number; synonyms: string[] };
 export type Query = { raw: string; terms: QueryTerm[]; identifiers: string[]; pathHints: string[] };
 
@@ -68,6 +81,12 @@ export function understandQuery(raw: string): Query {
     const related = new Set([...(SYNONYMS.get(text) ?? []), ...(SYNONYMS.get(base) ?? [])]);
     return { text, stem: base, weight: emphasized.has(text) ? 1.6 : 1, synonyms: [...related] };
   });
+  if (OPERAND_WORDS.test(raw)) {
+    for (const concept of OPERATION_CONCEPTS) {
+      if (!concept.trigger.test(raw) || terms.some((t) => t.text === concept.text)) continue;
+      terms.push({ text: concept.text, stem: stem(concept.text), weight: 1, synonyms: concept.related.filter((w) => w !== concept.text) });
+    }
+  }
   return { raw, terms, identifiers, pathHints };
 }
 
@@ -139,7 +158,14 @@ export function matchSymbols(files: FileInfo[], query: Query): SymbolHit[] {
   for (const doc of docs) {
     for (const token of new Set([...doc.name, ...doc.location, ...doc.signature, ...doc.description])) df.set(token, (df.get(token) ?? 0) + 1);
   }
-  const idf = (token: string): number => Math.log(1 + (docs.length - (df.get(token) ?? 0) + 0.5) / ((df.get(token) ?? 0) + 0.5));
+  // In a very small corpus every token is in a large share of the documents, so the plain inverse document frequency collapses towards
+  // zero (one indexed symbol gives 0.29) and even an exact name match falls under the noise floor below. Up to SMALL_CORPUS symbols the
+  // weight is therefore kept at 1 at least; larger corpora are unchanged. Found by the packaged MCP smoke test on a two-file workspace.
+  const SMALL_CORPUS = 12;
+  const idf = (token: string): number => {
+    const plain = Math.log(1 + (docs.length - (df.get(token) ?? 0) + 0.5) / ((df.get(token) ?? 0) + 0.5));
+    return docs.length <= SMALL_CORPUS ? Math.max(plain, 1) : plain;
+  };
 
   const hits: SymbolHit[] = [];
   const lowerIdentifiers = new Set(query.identifiers.map((i) => i.toLowerCase()));

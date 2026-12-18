@@ -217,10 +217,12 @@ test('a symlink swapped in after publication is detected, the target is untouche
 test('the staged file swapped for a symlink inside the staging directory is caught before publication', { skip: skip || fileSymlinksWork }, () => {
   const { dir, file } = replaceable();
   const ext = victim();
+  const reported: string[] = [];
 
   assert.throws(
     () =>
       createFileByHardLink(dir, NAME, 'x', 0o644, {
+        diagnostic: (d) => reported.push(d.operation),
         beforePublish: () => {
           const staged = path.join(dir, stageDirs(dir)[0] ?? '', 'file');
           fs.rmSync(staged);
@@ -229,6 +231,7 @@ test('the staged file swapped for a symlink inside the staging directory is caug
       }),
     /changed while it was being created/,
   );
+  assert.deepEqual(reported, ['remove the staging directory'], 'the staging directory kept because of the planted link is reported, not hidden');
 
   assert.equal(sha(ext.file), ext.before, 'the link target was neither linked nor written');
   assert.equal(fs.existsSync(file), false, 'nothing was published');
@@ -237,9 +240,11 @@ test('the staged file swapped for a symlink inside the staging directory is caug
 test('cleanup removes only what this call created: foreign content in the staging directory survives', { skip }, () => {
   const { dir, file } = replaceable();
   let foreign = '';
+  const reported: string[] = [];
 
   assert.equal(
     createFileByHardLink(dir, NAME, 'x', 0o644, {
+      diagnostic: (d) => reported.push(d.operation),
       beforePublish: () => {
         foreign = path.join(dir, stageDirs(dir)[0] ?? '', 'foreign.txt');
         fs.writeFileSync(foreign, 'not ours\n');
@@ -251,6 +256,7 @@ test('cleanup removes only what this call created: foreign content in the stagin
   assert.equal(fs.readFileSync(file, 'utf8'), 'x');
   assert.equal(fs.readFileSync(foreign, 'utf8'), 'not ours\n', 'a non-recursive rmdir never deletes what it did not create');
   assert.equal(fs.existsSync(path.join(path.dirname(foreign), 'file')), false, 'the staged name itself was removed');
+  assert.deepEqual(reported, ['remove the staging directory'], 'the staging directory that was kept because of the foreign entry is reported once, not hidden');
 });
 
 test('a staging directory that cannot be removed while the descriptor is open is removed once it is closed', { skip }, (t: TestContext) => {

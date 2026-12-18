@@ -1,0 +1,11 @@
+# Merge-request validation on GitLab: the same command and policy as the local hook.
+guardian:
+  image: node:22
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+    GUARDIAN_LLM: "off"
+  script:
+    - git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    - npx --yes --package code-guardian-ai guardian guard --base "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"

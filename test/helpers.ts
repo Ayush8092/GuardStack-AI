@@ -5,6 +5,8 @@ import type { Ctx } from '../src/context.js';
 import type { FileInfo, Lang } from '../src/core/ast/types.js';
 import { closeDb, openDb } from '../src/db/client.js';
 import { loadConfig, type Config } from '../src/utils/config.js';
+import { execFileSync } from 'node:child_process';
+import { currentUserSid } from '../src/db/windows-acl.js';
 
 const created: string[] = [];
 const open: Ctx[] = [];
@@ -13,6 +15,21 @@ export function workspace(files: Record<string, string | Buffer> = {}, prefix = 
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   created.push(dir);
   for (const [rel, content] of Object.entries(files)) write(dir, rel, content);
+  return dir;
+}
+
+export function privateStateHome(prefix = 'guardian-state-'): string {
+  const dir = workspace({}, prefix);
+
+  if (process.platform === 'win32') {
+    execFileSync('icacls.exe', [
+      dir,
+      '/inheritance:r',
+      '/grant:r', `*${currentUserSid()}:(OI)(CI)F`,
+      '/grant:r', '*S-1-5-18:(OI)(CI)F',
+    ], { stdio: 'ignore', windowsHide: true });
+  }
+
   return dir;
 }
 
@@ -93,5 +110,22 @@ export function createDirectoryLink(target: string, link: string): void {
     }
 
     fs.symlinkSync(target, link, 'junction');
+  }
+}
+
+// Replaces `file` with a DIFFERENT file (a new inode) holding `content`, the way a concurrent writer would, and returns only once the replacement is complete.
+// The new file is written under a temporary name first, so both inodes exist at the same moment and cannot share a number.
+// POSIX: rename over the existing name (atomic). Windows does not reliably support renaming over an existing name, least of all while a handle is open on
+// it, so there the original name is unlinked first and the temporary file is renamed into the now vacant path. A failure is thrown, never swallowed: a test that
+// depends on the replacement must not continue as if it had happened.
+export function replaceFile(file: string, content: string | Buffer, platform: NodeJS.Platform = process.platform): void {
+  const next = `${file}.next`;
+  fs.writeFileSync(next, content);
+  try {
+    if (platform === 'win32') fs.unlinkSync(file);
+    fs.renameSync(next, file);
+  } catch (err) {
+    fs.rmSync(next, { force: true });
+    throw err;
   }
 }

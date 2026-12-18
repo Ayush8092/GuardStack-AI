@@ -1,3 +1,4 @@
+import { builtinModules } from 'node:module';
 import path from 'node:path';
 import ignore from 'ignore';
 import type { Config } from '../../utils/config.js';
@@ -7,8 +8,10 @@ import { describeHealth } from './health.js';
 import type { Project } from './indexer.js';
 import type { PackageInfo } from './packages.js';
 import { createResolver, type Unresolved } from './resolver.js';
+import { findDuplicates } from './duplicates.js';
+import type { DuplicateEvidence } from './similarity.js';
 import type { TsConfigInfo } from './tsconfig.js';
-import { PROFILE_ENTRIES, REMEDIATION, type Classification, type Confidence, type Method, type Profile, type Rule, type Severity } from './rules.js';
+import { DEFAULT_NEAR_THRESHOLD, PROFILE_ENTRIES, REMEDIATION, type Classification, type Confidence, type Method, type Profile, type Rule, type Severity } from './rules.js';
 import type { FileInfo, Lang } from './types.js';
 
 export type { Rule, Severity, Confidence, Method, Classification } from './rules.js';
@@ -31,6 +34,8 @@ export type Finding = {
   remediation: string;
   // Only for orphan-file and dead-export: how far "unused" can be trusted.
   classification?: Classification;
+  // Only for the duplicate rules: detection type, similarity, locations, parameter comparison and name differences, as data.
+  duplicate?: DuplicateEvidence;
 };
 
 export type Graph = {
@@ -39,10 +44,60 @@ export type Graph = {
   links: { source: string; target: string; runtime: boolean }[];
 };
 
-export type UnresolvedImport = Unresolved & { file: string; line: number };
+// `kind` and `runtime` say how the import that did not resolve was written (a load-time import wins over a lazy or type-only one, as for packages).
+export type UnresolvedImport = Unresolved & { file: string; line: number; kind?: EdgeKind; runtime?: boolean };
+
+// One resolved dependency between two indexed files, kept per kind of import so that a graph can say HOW a file depends on another
+// (a load-time import, a type-only import, a re-export, a require, a lazy import). The pairs are exactly the pairs of `graph.links`.
+export type EdgeKind = 'import' | 'type-import' | 'reexport' | 'require' | 'dynamic';
+export type DependencyEdge = {
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  // Load-time dependency: not a lazy import() and not type-only (the same rule as Graph.links[].runtime).
+  runtime: boolean;
+  // Number of import statements that make up this edge, the first lines they are on (at most 8, ascending) and the imported names
+  // (at most 12, sorted; '*' is a whole-module or namespace import). `nameCount` is the number of distinct names before the cut.
+  count: number;
+  lines: number[];
+  names: string[];
+  nameCount: number;
+};
 
 // `unsupported` lists imports the resolver cannot judge (bundler aliases, unmapped built packages); they are not findings.
-export type Analysis = { graph: Graph; findings: Finding[]; cycles: Cycle[]; unresolved: UnresolvedImport[]; unsupported: UnresolvedImport[] };
+// consumers: for each indexed file, which other files import each of its names (capped per name). externals: for each file, the
+// packages it imports that are not part of the workspace (JavaScript and TypeScript only). publicEntries: files a package manifest
+// exposes. The three exist for the maturity analysis; they are not part of any JSON report.
+// kind: how the package is imported (a load-time import wins over a lazy or type-only one); runtime: some import of it runs at load time.
+// `names`: the distinct names imported from the package across the file's imports of it, sorted ('*' is a whole-module or namespace import), capped at MAX_EXTERNAL_NAMES.
+// `nameCount` is the exact number of distinct names imported from the package by the file (not limited by MAX_EXTERNAL_NAMES, which only
+// limits the list kept in `names`). Optional: absent on values built by older callers, which fall back to names.length.
+export type ExternalImport = { line: number; typeOnly: boolean; kind?: EdgeKind; runtime?: boolean; names?: string[]; nameCount?: number };
+const MAX_EXTERNAL_NAMES = 100;
+const mergeNames = (a: readonly string[] | undefined, b: readonly string[]): string[] => [...new Set([...(a ?? []), ...b])].sort(compareText).slice(0, MAX_EXTERNAL_NAMES);
+export type Analysis = {
+  graph: Graph;
+  findings: Finding[];
+  cycles: Cycle[];
+  unresolved: UnresolvedImport[];
+  unsupported: UnresolvedImport[];
+  consumers: ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>;
+  externals: ReadonlyMap<string, ReadonlyMap<string, ExternalImport>>;
+  publicEntries: readonly string[];
+  // Every resolved dependency by kind (see DependencyEdge), and the files treated as entry points (conventions, profile, entryPoints in
+  // .guardianrc, package entries). Both exist for graph export and are not part of the `scan --json` report.
+  edges: readonly DependencyEdge[];
+  entryFiles: readonly string[];
+  // Limits that cut the duplicate search short (candidate or finding caps). Empty when nothing was cut; never part of a finding.
+  limits: string[];
+};
+
+const MAX_CONSUMERS_PER_NAME = 25;
+const EXTERNAL_KIND_RANK: Record<EdgeKind, number> = { import: 0, require: 1, reexport: 2, dynamic: 3, 'type-import': 4 };
+const COMPAT_NAME = /(^|[/._-])(compat|legacy|deprecated|shims?|polyfills?|back-?compat|backward-?compat(?:ibility)?)([/._-]|$)/i;
+const COMPAT_MAX_LINES = 30;
+const PACKAGE_SPECIFIER = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(?:\/.*)?$/i;
+const packageNameOf = (spec: string): string => (spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]);
 
 export type AnalyzeOptions = {
   // Maps a path to the identity used in finding keys. A baseline passes renames here so that a file which was only
@@ -55,7 +110,7 @@ export type AnalyzeOptions = {
   known?: Iterable<string>;
   complete?: boolean;
   // Entry points, severities and exceptions from .guardianrc (the historical one when analysing a baseline).
-  config?: Partial<Pick<Config, 'profile' | 'entryPoints' | 'rules' | 'exceptions'>>;
+  config?: Partial<Pick<Config, 'profile' | 'entryPoints' | 'rules' | 'exceptions' | 'nearDuplicateThreshold'>>;
 };
 
 const TEST_FILE =
@@ -77,7 +132,6 @@ const conventionalEntry = (p: string): boolean => ENTRY_FILE.test(p) || FRAMEWOR
 // Directories whose contents frameworks and plugin systems load by convention rather than by import.
 const RUNTIME_DIR = /(^|\/)(?:plugins?|adapters?|handlers?|commands?|jobs?|workers?|listeners?|subscribers?|providers?|migrations?|seeds?|strategies|drivers?|loaders?|extensions?|middlewares?|controllers?|resolvers?|modules?)\//i;
 
-type Located = { file: string; line: number; name: string; exported: boolean; body?: string };
 type Edge = { runtime: boolean };
 
 function suppressionSeverity(kind: string): Severity {
@@ -121,7 +175,7 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
   const used = new Map<string, Set<string>>();
   const forwards = new Map<string, { target: string; imported: string; exported: string }[]>();
   const unresolved: UnresolvedImport[] = [];
-  const seenUnresolved = new Set<string>();
+  const seenUnresolved = new Map<string, number>();
 
   const addUse = (file: string, name: string): void => {
     const names = used.get(file) ?? new Set<string>();
@@ -147,18 +201,61 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
     }
   };
 
+  const edgeDetails = new Map<string, { edge: DependencyEdge; lines: Set<number>; names: Set<string> }>();
   const consumed: { file: string; name: string }[] = [];
   const selfImports = new Set<string>();
+  const consumers = new Map<string, Map<string, Set<string>>>();
+  const externals = new Map<string, Map<string, ExternalImport>>();
+  // Every distinct name per (file, package), so the count stays exact beyond the cap on the kept list. Bounded by the imports the parser kept.
+  const externalNames = new Map<string, Set<string>>();
+  const recordConsumer = (target: string, name: string, importer: string): void => {
+    const byName = consumers.get(target) ?? new Map<string, Set<string>>();
+    consumers.set(target, byName);
+    const set = byName.get(name) ?? new Set<string>();
+    byName.set(name, set);
+    if (set.size < MAX_CONSUMERS_PER_NAME) set.add(importer);
+  };
 
   for (const file of files) {
     for (const imp of file.imports) {
       const resolution = resolve(file, imp);
 
+      if (resolution.targets.length === 0 && !resolution.unresolved && file.lang !== 'python' && PACKAGE_SPECIFIER.test(imp.source) && !builtinModules.includes(imp.source.split('/')[0])) {
+        const name = packageNameOf(imp.source);
+        const byPackage = externals.get(file.path) ?? new Map<string, ExternalImport>();
+        externals.set(file.path, byPackage);
+        const seen = byPackage.get(name);
+        const nameKey = `${file.path}\0${name}`;
+        const nameSet = externalNames.get(nameKey) ?? new Set<string>();
+        externalNames.set(nameKey, nameSet);
+        for (const n of imp.names) nameSet.add(n);
+        // A runtime import anywhere in the file wins over a type-only one; the first line is kept.
+        const thisKind: EdgeKind = imp.kind === 'import' ? (imp.typeOnly ? 'type-import' : 'import') : imp.kind;
+        const thisRuntime = imp.kind !== 'dynamic' && !imp.typeOnly;
+        if (!seen) byPackage.set(name, { line: imp.line, typeOnly: imp.typeOnly, kind: thisKind, runtime: thisRuntime, names: mergeNames(undefined, imp.names) });
+        else {
+          const seenRuntime = seen.runtime ?? !seen.typeOnly;
+          const seenKind = seen.kind ?? 'import';
+          const take = thisRuntime !== seenRuntime ? thisRuntime : EXTERNAL_KIND_RANK[thisKind] < EXTERNAL_KIND_RANK[seenKind];
+          byPackage.set(name, { line: seen.line, typeOnly: seen.typeOnly && imp.typeOnly, kind: take ? thisKind : seenKind, runtime: seenRuntime || thisRuntime, names: mergeNames(seen.names, imp.names) });
+        }
+      }
+
       if (resolution.unresolved) {
         const key = `${file.path}\0${imp.source}`;
-        if (!seenUnresolved.has(key)) {
-          seenUnresolved.add(key);
-          unresolved.push({ ...resolution.unresolved, file: file.path, line: imp.line });
+        const thisKind: EdgeKind = imp.kind === 'import' ? (imp.typeOnly ? 'type-import' : 'import') : imp.kind;
+        const thisRuntime = imp.kind !== 'dynamic' && !imp.typeOnly;
+        const at = seenUnresolved.get(key);
+        if (at === undefined) {
+          seenUnresolved.set(key, unresolved.length);
+          unresolved.push({ ...resolution.unresolved, file: file.path, line: imp.line, kind: thisKind, runtime: thisRuntime });
+        } else {
+          // The same specifier imported again in the same file: the first line is kept; a load-time import wins over a lazy or type-only one.
+          const seen = unresolved[at] as UnresolvedImport;
+          const seenRuntime = seen.runtime ?? false;
+          const seenKind = seen.kind ?? 'import';
+          const take = thisRuntime !== seenRuntime ? thisRuntime : EXTERNAL_KIND_RANK[thisKind] < EXTERNAL_KIND_RANK[seenKind];
+          unresolved[at] = { ...seen, kind: take ? thisKind : seenKind, runtime: seenRuntime || thisRuntime };
         }
       }
 
@@ -171,6 +268,15 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
           if (runtime && !bareRelativePython) selfImports.add(file.path);
           continue;
         }
+        const kind: EdgeKind = imp.kind === 'import' ? (imp.typeOnly ? 'type-import' : 'import') : imp.kind;
+        const detailKey = `${file.path}\0${hit.file}\0${kind}`;
+        let detail = edgeDetails.get(detailKey);
+        if (!detail) edgeDetails.set(detailKey, (detail = { edge: { source: file.path, target: hit.file, kind, runtime: false, count: 0, lines: [], names: [], nameCount: 0 }, lines: new Set(), names: new Set() }));
+        detail.edge.runtime = detail.edge.runtime || runtime;
+        detail.edge.count++;
+        detail.lines.add(imp.line);
+        for (const name of hit.names.length > 0 ? hit.names : imp.names) detail.names.add(name);
+
         const edgeKey = `${file.path}\0${hit.file}`;
         const edge = edges.get(edgeKey);
         if (edge) edge.runtime = edge.runtime || runtime;
@@ -180,7 +286,10 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
         importers.add(file.path);
         importedBy.set(hit.file, importers);
 
-        if (imp.kind !== 'reexport') for (const name of hit.names) consumed.push({ file: hit.file, name });
+        if (imp.kind !== 'reexport') for (const name of hit.names) {
+          consumed.push({ file: hit.file, name });
+          recordConsumer(hit.file, name, file.path);
+        }
         // `const User = require('./user'); User.all()` records the members read (all), but what was required is the value the
         // module assigned to module.exports: its default export. Using any member of it uses the export itself.
         if (imp.kind === 'require' && file.lang !== 'python' && hit.names.length > 0 && !hit.names.includes('default')) consumed.push({ file: hit.file, name: 'default' });
@@ -196,6 +305,23 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
   }
 
   for (const { file, name } of consumed) markUsed(file, name, new Set());
+  // A name imported through a barrel is also consumed from the module that defines it, so exports can be traced to their users.
+  {
+    const seen = new Set<string>();
+    const pending: { file: string; name: string; who: ReadonlySet<string> }[] = [];
+    for (const [file, byName] of consumers) for (const [name, who] of byName) if (forwards.has(file)) pending.push({ file, name, who: new Set(who) });
+    for (let item = pending.pop(); item; item = pending.pop()) {
+      const key = `${item.file}\0${item.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      for (const forward of forwards.get(item.file) ?? []) {
+        const next = item.name === '*' ? forward.imported : forward.exported === item.name ? forward.imported : forward.exported === '*' && item.name !== 'default' ? item.name : undefined;
+        if (next === undefined) continue;
+        for (const importer of item.who) if (importer !== forward.target) recordConsumer(forward.target, next, importer);
+        pending.push({ file: forward.target, name: next, who: item.who });
+      }
+    }
+  }
   // A real entry point (nothing imports it) exposes everything it re-exports. An imported barrel is tracked name by name.
   for (const file of files) if (isEntry(file.path) && !importedBy.has(file.path)) markUsed(file.path, '*', new Set());
 
@@ -213,6 +339,14 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
   const inCycle = new Set(cycles.flatMap((c) => c.modules));
 
   const orphans = new Set(files.filter((f) => !importedBy.has(f.path) && !isTest(f.path) && !isEntry(f.path)).map((f) => f.path));
+
+  const dependencyEdges: DependencyEdge[] = [...edgeDetails.values()]
+    .map(({ edge, lines, names }) => {
+      const sortedNames = [...names].sort(compareText);
+      return { ...edge, lines: [...lines].sort((a, b) => a - b).slice(0, 8), names: sortedNames.slice(0, 12), nameCount: sortedNames.length };
+    })
+    .sort((a, b) => compareText(a.source, b.source) || compareText(a.target, b.target) || compareText(a.kind, b.kind));
+  const entryFiles = files.filter((f) => isEntry(f.path)).map((f) => f.path).sort(compareText);
 
   const graph: Graph = {
     nodes: files.map((f) => ({
@@ -342,69 +476,51 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
     }
   }
 
-  const byHash = new Map<string, Located[]>();
-  const byStruct = new Map<string, Located[]>();
-  const byName = new Map<string, Located[]>();
-  for (const f of files.filter((x) => !isTest(x.path))) {
-    for (const s of f.symbols) {
-      const where: Located = { file: f.path, line: s.line, name: s.name, exported: Boolean(s.exportName), body: s.bodyHash };
-      if (s.bodyHash) push(byHash, s.bodyHash, where);
-      if (s.structHash) push(byStruct, s.structHash, where);
-      if ((s.kind === 'function' || s.kind === 'class') && !GENERIC_NAMES.has(s.name) && !s.name.startsWith('_')) push(byName, s.name, where);
-    }
+  const limits: string[] = [];
+  for (const draft of findDuplicates({
+    files,
+    id,
+    isTest,
+    isFrameworkFile: (p) => FRAMEWORK_FILE.test(p),
+    isRuntimeDir: (p) => RUNTIME_DIR.test(p),
+    genericNames: GENERIC_NAMES,
+    exportUsed: (file, name) => Boolean(used.get(file)?.has(name) || used.get(file)?.has('*')),
+    importTargets: (file, imp) => resolve(file, imp).targets.map((t) => t.file),
+    nearThreshold: settings.nearDuplicateThreshold ?? DEFAULT_NEAR_THRESHOLD,
+    onLimit: (note) => limits.push(note),
+  })) {
+    add(draft);
   }
 
-  const place = (w: Located): string => `${w.name} (${w.file}:${w.line})`;
-  const exact = new Set<string>();
-  const memberKey = (w: Located): string => `${id(w.file)}:${w.name}`;
-
-  for (const group of byHash.values()) {
-    if (group.length < 2) continue;
-    group.forEach((w) => exact.add(`${w.file}:${w.name}`));
+  // ---- compat-shim: an unnecessary compatibility layer. Evidence, all of it required: (1) the file's own name or directory says it is a
+  // compatibility layer (compat, legacy, deprecated, shim, polyfill, backcompat); (2) it declares nothing of its own, every export is a
+  // re-export of a module in this project; (3) it is small; (4) other indexed files still import through it, so the indirection is in
+  // use (an unimported file is the orphan-file rule's business); (5) it is not an entry point or a package's public entry, which may
+  // exist for consumers this scan cannot see. A re-export-only barrel without such a name is NOT reported: barrels are legitimate.
+  for (const f of files) {
+    if (isTest(f.path) || isEntry(f.path) || damaged.has(f.path)) continue;
+    if (!COMPAT_NAME.test(f.path)) continue;
+    const forwarded = forwards.get(f.path) ?? [];
+    if (forwarded.length === 0 || f.lines > COMPAT_MAX_LINES) continue;
+    if (f.symbols.some((s) => s.kind !== 'reexport')) continue;
+    const importers = [...(importedBy.get(f.path) ?? [])].filter((p) => !isTest(p));
+    if (importers.length === 0) continue;
+    const targets = [...new Set(forwarded.map((x) => x.target))].sort(compareText);
     add({
-      rule: 'duplicate-body',
-      severity: 'high',
-      file: group[0].file,
-      line: group[0].line,
-      message: `Textually identical implementation (whitespace-normalized text match, not a semantic comparison): ${group.slice(0, 4).map(place).join(', ')}`,
-      key: `duplicate-body|${group.map(memberKey).sort(compareText).join(',')}`,
-      confidence: 'high',
-      method: 'exact-text-match',
-      evidence: [`${group.length} functions have the same body once whitespace is ignored`, ...group.slice(0, 6).map(place)],
-    });
-  }
-
-  const MAX_SIMILAR_GROUP = 8;
-  for (const group of byStruct.values()) {
-    if (group.length < 2 || group.length > MAX_SIMILAR_GROUP) continue;
-    if (group.every((w) => exact.has(`${w.file}:${w.name}`))) continue;
-    add({
-      rule: 'similar-structure',
-      severity: 'medium',
-      file: group[0].file,
-      line: group[0].line,
-      message: `Structurally similar implementation (same syntax tree after renaming local variables and normalizing literals; not a semantic comparison): ${group.slice(0, 4).map(place).join(', ')}`,
-      key: `similar-structure|${group.map(memberKey).sort(compareText).join(',')}`,
-      confidence: 'medium',
-      method: 'normalized-structure-match',
-      evidence: [`${group.length} functions have the same syntax tree shape (at least 40 tokens)`, 'local names, literal values and type annotations were ignored; called functions and property names were not', ...group.slice(0, 6).map(place)],
-    });
-  }
-
-  for (const [name, group] of byName) {
-    const distinctFiles = new Set(group.map((w) => w.file));
-    const alreadyCovered = group.every((w) => exact.has(`${w.file}:${w.name}`));
-    if (distinctFiles.size < 2 || !group.some((w) => w.exported) || alreadyCovered) continue;
-    add({
-      rule: 'duplicate-symbol',
+      rule: 'compat-shim',
       severity: 'low',
-      file: group[0].file,
-      line: group[0].line,
-      message: `${name} is defined in ${distinctFiles.size} files: ${group.slice(0, 4).map((w) => `${w.file}:${w.line}`).join(', ')} (same name only; the bodies were not found to match)`,
-      key: `duplicate-symbol|${name}|${[...distinctFiles].map(id).sort(compareText).join(',')}`,
-      confidence: 'low',
-      method: 'name-match',
-      evidence: [`the name ${name} is declared in ${distinctFiles.size} files`, 'a shared name says nothing about shared behaviour'],
+      file: f.path,
+      message: `${f.path} is a compatibility layer that only re-exports ${targets.join(', ')} and declares nothing of its own; ${importers.length} file(s) still import through it`,
+      key: `compat-shim|${id(f.path)}`,
+      confidence: complete ? 'medium' : 'low',
+      method: 'import-graph',
+      evidence: [
+        `the path of ${f.path} names it a compatibility layer`,
+        `${f.lines} line(s), no declarations: every export is a re-export of ${targets.join(', ')}`,
+        `imported by ${importers.slice(0, 5).join(', ')}${importers.length > 5 ? `, and ${importers.length - 5} more` : ''}`,
+        'not an entry point or a package public entry; consumers outside this workspace are not visible, so confirm it is not published for them before removing it',
+        ...(complete ? [] : ['the scan was incomplete, so an importer outside the part that was read may exist'])
+      ],
     });
   }
 
@@ -482,6 +598,38 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
   }
 
   // Project configuration: per-rule severity (or off) and path exceptions.
+  const kept = applyConfigRules(findings, settings);
+  findings.length = 0;
+  findings.push(...kept);
+
+  sortFindings(findings);
+
+  // The exact distinct-name count per (file, package); the kept list stays capped at MAX_EXTERNAL_NAMES.
+  for (const [file, byPackage] of externals) {
+    for (const [name, use] of byPackage) {
+      const all = externalNames.get(`${file}\0${name}`);
+      if (all) byPackage.set(name, { ...use, names: [...all].sort(compareText).slice(0, MAX_EXTERNAL_NAMES), nameCount: all.size });
+    }
+  }
+
+  return {
+    graph,
+    findings,
+    cycles,
+    unresolved: unresolved.filter((u) => u.reason !== 'unsupported'),
+    unsupported: unresolved.filter((u) => u.reason === 'unsupported'),
+    consumers,
+    externals,
+    publicEntries: [...publicEntries].sort(compareText),
+    edges: dependencyEdges,
+    entryFiles,
+    limits,
+  };
+}
+
+// Per-rule severity (or 'off') and path exceptions from .guardianrc. Findings of the maturity rules go through the same filter, so a
+// rule turned off or an exception written once applies to every rule alike.
+export function applyConfigRules(findings: Finding[], settings: Partial<Pick<Config, 'rules' | 'exceptions'>>): Finding[] {
   const ruleSettings = settings.rules ?? {};
   const exceptions = (settings.exceptions ?? []).map((e) => ({ rule: e.rule, symbol: e.symbol, matcher: ignore().add(e.path) }));
   const kept = findings.filter((f) => {
@@ -492,18 +640,18 @@ export function analyze(files: FileInfo[], options: AnalyzeOptions = {}): Analys
     const level = ruleSettings[f.rule];
     if (level && level !== 'off') f.severity = level;
   }
-  findings.length = 0;
-  findings.push(...kept);
-
-  const weight: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
-  findings.sort(
-    (a, b) => weight[a.severity] - weight[b.severity] || compareText(a.rule, b.rule) || compareText(a.file, b.file) || (a.line ?? 0) - (b.line ?? 0) || compareText(a.key, b.key),
-  );
-
-  return { graph, findings, cycles, unresolved: unresolved.filter((u) => u.reason !== 'unsupported'), unsupported: unresolved.filter((u) => u.reason === 'unsupported') };
+  return kept;
 }
 
-export function analyzeProject(project: Pick<Project, 'files' | 'tsconfigs' | 'packages' | 'foreignExtensions' | 'knownPaths' | 'complete'>, config: Pick<Config, 'pythonRoots'> & Partial<Pick<Config, 'profile' | 'entryPoints' | 'rules' | 'exceptions'>>): Analysis {
+const SEVERITY_WEIGHT: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
+
+export function sortFindings(findings: Finding[]): void {
+  findings.sort(
+    (a, b) => SEVERITY_WEIGHT[a.severity] - SEVERITY_WEIGHT[b.severity] || compareText(a.rule, b.rule) || compareText(a.file, b.file) || (a.line ?? 0) - (b.line ?? 0) || compareText(a.key, b.key),
+  );
+}
+
+export function analyzeProject(project: Pick<Project, 'files' | 'tsconfigs' | 'packages' | 'foreignExtensions' | 'knownPaths' | 'complete'>, config: Pick<Config, 'pythonRoots'> & Partial<Pick<Config, 'profile' | 'entryPoints' | 'rules' | 'exceptions' | 'nearDuplicateThreshold'>>): Analysis {
   return analyze(project.files, {
     tsconfigs: project.tsconfigs,
     packages: project.packages,

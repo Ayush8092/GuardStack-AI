@@ -8,7 +8,7 @@ import { CACHE_VERSION, schema } from './schema.js';
 // generated or hidden columns, foreign keys, CHECK / DEFAULT / COLLATE clauses, WITHOUT ROWID or STRICT tables).
 //
 // Versions. CACHE_VERSION is the current layout. 5 is the oldest layout this code migrates (CHANGELOG: cache versions 5 and 6; 7 added
-// the `usage_archive` table, which a migration simply creates): the `files` table of an older version is dropped and rebuilt, and its
+// the `usage_archive` table, which a migration simply creates; 8 to 14 only changed the stored file results (14: comment-insensitive body hashes), so the `files` table is rebuilt): the `files` table of an older version is dropped and rebuilt, and its
 // `usage` statistics are kept after they pass the same checks. Version 0 is a database
 // that has never been written (it must hold no objects at all). Any other version (older ones nothing here can vouch for, and
 // versions from a newer release) is not trusted and is replaced like a corrupted file.

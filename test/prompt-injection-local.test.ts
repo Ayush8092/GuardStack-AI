@@ -55,7 +55,10 @@ function hostileProject(): { project: Project; files: FileInfo[] } {
   return { project, files };
 }
 
-const ALLOWED_HEADINGS = ['# Codebase map: ', '# New workspace', '# Existing code', '# 1 more file', '# 2 more file', '# 3 more file', '# 4 more file', '# 5 more file', '# 6 more file', '# 7 more file', '## Task (your request, unchanged)', '## Acceptance criteria (check each before finishing)', '## Reuse existing code', '## Possibly related (weak match, check before reusing)', '## No confident match', '## Related modules', '## Constraints'];
+const ALLOWED_HEADINGS = ['# Codebase map: ', '# New workspace', '# Existing code', '# 1 more file', '# 2 more file', '# 3 more file', '# 4 more file', '# 5 more file', '# 6 more file', '# 7 more file', '## Task (your request, unchanged)', '## Acceptance criteria (check each before finishing)', '## Reuse existing code', '## Possibly related (weak match, check before reusing)', '## No confident match', '## Related modules', '## Constraints',
+  // Milestone 3: headings written by the tool itself (never repository text).
+  '## Best matches for this request', '## Types and helpers these depend on', '## Callers (changing a signature', '# Other files (exported signatures)', '# Re-export modules',
+  '## Existing types and contracts to reuse', '## Not found in the index', '## Files likely to need changes', '## Dependencies already in use', '## Existing conventions', '## Architectural constraints', '## Implementation requirements', '## Avoid duplicate functionality', '## Testing and acceptance'];
 const UNSAFE_INVISIBLE = new RegExp(`[\\u0000-\\u0009\\u000b-\\u001f${HIDDEN_CLASS}${JOINER_CLASS}]`, 'u');
 
 function assertWellFormed(text: string, label: string): void {

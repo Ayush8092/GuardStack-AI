@@ -99,3 +99,33 @@ test('the probe script refuses to probe when it cannot show the privilege state 
   const noDir = spawnSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env, GUARDIAN_PROBE_DIR: '' } });
   assert.equal(noDir.status, 2);
 });
+
+test('strict gate (requirePresent): both privileges must be listed AND Disabled; "not held" is not accepted', () => {
+  const base = [row('SeChangeNotifyPrivilege', 'Enabled')];
+  const both = [...base, row('SeBackupPrivilege', 'Disabled'), row('SeRestorePrivilege', 'Disabled')].join('\r\n');
+  assert.equal(evaluatePrivilegeRows(true, both, true).check, 'ok');
+  assert.match(evaluatePrivilegeRows(true, base.join('\n'), true).check, /SeBackupPrivilege is not present.*SeRestorePrivilege is not present/);
+  assert.match(evaluatePrivilegeRows(true, [...base, row('SeBackupPrivilege', 'Disabled')].join('\n'), true).check, /SeRestorePrivilege is not present/);
+  assert.match(evaluatePrivilegeRows(true, [...base, row('SeBackupPrivilege', 'Enabled'), row('SeRestorePrivilege', 'Disabled')].join('\n'), true).check, /SeBackupPrivilege is ENABLED/);
+  assert.match(evaluatePrivilegeRows(false, '', true).check, /cannot be established/);
+  assert.equal(evaluatePrivilegeRows(true, base.join('\n')).check, 'ok'); // the default (used by the isolation proof) still accepts "not held"
+});
+
+test('a row of a watched privilege that cannot be read fails closed: it is not mistaken for \"not held\" (default and strict mode)', () => {
+  const base = [row('SeChangeNotifyPrivilege', 'Enabled')];
+  const unreadable = [
+    '"SeBackupPrivilege","Back up files and directories"', // state column missing
+    '"SeBackupPrivilege","Back up files and directories","Enabled","extra"', // an extra column
+    '"SeRestorePrivilege","Restore files and directories",Enabled', // state not quoted
+    'SeRestorePrivilege,Restore files and directories,Disabled', // not CSV-quoted at all
+  ];
+  for (const line of unreadable) {
+    const name = /Se(Backup|Restore)Privilege/.exec(line)?.[0] as string;
+    for (const strict of [false, true]) assert.match(evaluatePrivilegeRows(true, [...base, line].join('\r\n'), strict).check, new RegExp(`${name} has a row that cannot be read`), `${line} (strict=${String(strict)})`);
+  }
+  // a readable row of the other privilege does not make an unreadable one acceptable
+  assert.match(evaluatePrivilegeRows(true, [...base, unreadable[0] as string, row('SeRestorePrivilege', 'Disabled')].join('\n')).check, /SeBackupPrivilege has a row that cannot be read/);
+  // well-formed output is judged as before, including the other privileges' descriptions
+  assert.equal(evaluatePrivilegeRows(true, [...base, row('SeBackupPrivilege', 'Disabled'), row('SeRestorePrivilege', 'Disabled')].join('\r\n')).check, 'ok');
+  assert.equal(evaluatePrivilegeRows(true, base.join('\n')).check, 'ok');
+});

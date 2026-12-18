@@ -190,7 +190,8 @@ const WRAPPER = [
   '$r',
   "if ($r -notmatch 'VERIFIED=True') { exit 97 }",
   "$ErrorActionPreference = 'Continue'",
-  '& $env:GUARDIAN_PROBE_NODE $env:GUARDIAN_PROBE_SCRIPT',
+  '$nodeArgs = @(ConvertFrom-Json -InputObject $env:GUARDIAN_PROBE_ARGS)',
+  '& $env:GUARDIAN_PROBE_NODE @nodeArgs $env:GUARDIAN_PROBE_SCRIPT',
   'exit $LASTEXITCODE',
 ].join('\n');
 
@@ -199,27 +200,70 @@ export const snapshotPrivileges = (): Privilege[] => {
   return r.error || r.status !== 0 ? [] : parseWhoamiPriv(r.stdout ?? '');
 };
 
-// Runs the probe against `dir` (a directory whose DACL denies the current user) in a child with both privileges disabled. Does not touch the privileges of this process.
-export const runProbeWithoutBackupPrivileges = (dir: string): LaunchResult => {
-  const result: LaunchResult = { launchFailure: '', exitCode: null, adjusterVerified: null, adjusterLines: [], report: null, stderr: '', parentBefore: [], parentAfter: [] };
+export type IsolatedRun = {
+  launchFailure: string; // non-empty when powershell could not be run, or the child timed out
+  timedOut: boolean;
+  exitCode: number | null;
+  adjusterVerified: boolean | null; // from the PowerShell wrapper: null = it never printed a verdict
+  adjusterLines: string[];
+  stdout: string;
+  stderr: string;
+  parentBefore: Privilege[];
+  parentAfter: Privilege[];
+};
+export type IsolatedOptions = { script: string; nodeArgs?: string[]; env?: Record<string, string>; cwd?: string; timeoutMs?: number };
+
+// The file URL of the tsx loader, so a child can run TypeScript from src/ the way `node --import tsx --test` does for the tests themselves.
+export const tsxImportSpecifier = (): string => {
+  try {
+    return import.meta.resolve('tsx');
+  } catch {
+    return 'tsx';
+  }
+};
+
+// THE mechanism (the only one): runs `node <nodeArgs> <script>` in a child whose token has SeBackupPrivilege and SeRestorePrivilege disabled and verified, bounded by
+// a timeout, and snapshots the privileges of this process before and after. This process's token is never adjusted. The caller decides what the child's output means
+// and must treat adjusterVerified !== true as "the child's privilege state is not established".
+export const runScriptWithoutBackupPrivileges = (o: IsolatedOptions): IsolatedRun => {
+  const result: IsolatedRun = { launchFailure: '', timedOut: false, exitCode: null, adjusterVerified: null, adjusterLines: [], stdout: '', stderr: '', parentBefore: [], parentAfter: [] };
   if (process.platform !== 'win32') {
     result.launchFailure = 'not Windows';
     return result;
   }
   result.parentBefore = snapshotPrivileges();
-  const env: NodeJS.ProcessEnv = { ...process.env, GUARDIAN_PROBE_DIR: dir, GUARDIAN_PROBE_NODE: process.execPath, GUARDIAN_PROBE_SCRIPT: PROBE_SCRIPT };
-  delete env.NODE_TEST_CONTEXT; // the probe is not a node:test child
+  const env: NodeJS.ProcessEnv = { ...process.env, ...o.env, GUARDIAN_PROBE_NODE: process.execPath, GUARDIAN_PROBE_SCRIPT: o.script, GUARDIAN_PROBE_ARGS: JSON.stringify(o.nodeArgs ?? []) };
+  delete env.NODE_TEST_CONTEXT; // the child is not a node:test child
   const run = spawnSync(system32(path.join('WindowsPowerShell', 'v1.0', 'powershell.exe')), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WRAPPER, 'utf16le').toString('base64')], {
-    encoding: 'utf8', windowsHide: true, timeout: 180_000, maxBuffer: 4 << 20, env, stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8', windowsHide: true, timeout: o.timeoutMs ?? 180_000, maxBuffer: 4 << 20, env, cwd: o.cwd, stdio: ['ignore', 'pipe', 'pipe'],
   });
+  if (run.error) {
+    result.launchFailure = run.error.message.split('\n')[0] as string;
+    result.timedOut = (run.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
+    // Best effort: spawnSync stops only the PowerShell process; take its children (the node child) with it while the tree can still be found.
+    if (result.timedOut && run.pid) spawnSync(system32('taskkill.exe'), ['/PID', String(run.pid), '/T', '/F'], { windowsHide: true, timeout: 30_000 });
+  }
   result.parentAfter = snapshotPrivileges();
-  if (run.error) result.launchFailure = run.error.message.split('\n')[0] as string;
   result.exitCode = run.status;
-  result.stderr = (run.stderr ?? '').trim().slice(0, 2000);
-  const out = run.stdout ?? '';
-  const adjusted = parseAdjusterOutput(out);
+  result.stderr = (run.stderr ?? '').trim().slice(0, 4000);
+  result.stdout = run.stdout ?? '';
+  const adjusted = parseAdjusterOutput(result.stdout);
   result.adjusterVerified = adjusted.verified;
   result.adjusterLines = adjusted.lines;
-  result.report = parseProbeResult(out);
   return result;
+};
+
+// The privilege-isolation PROOF (test/windows-no-privilege-acl.test.ts): runs the file-creation probe against `dir` (a directory whose DACL denies the current user).
+export const runProbeWithoutBackupPrivileges = (dir: string): LaunchResult => {
+  const run = runScriptWithoutBackupPrivileges({ script: PROBE_SCRIPT, env: { GUARDIAN_PROBE_DIR: dir } });
+  return {
+    launchFailure: run.launchFailure,
+    exitCode: run.exitCode,
+    adjusterVerified: run.adjusterVerified,
+    adjusterLines: run.adjusterLines,
+    report: parseProbeResult(run.stdout),
+    stderr: run.stderr.slice(0, 2000),
+    parentBefore: run.parentBefore,
+    parentAfter: run.parentAfter,
+  };
 };

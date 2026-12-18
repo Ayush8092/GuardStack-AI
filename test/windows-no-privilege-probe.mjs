@@ -20,23 +20,36 @@ export const RESULT_PREFIX = 'GUARDIAN_NOPRIV_RESULT ';
 export const WATCHED = ['SeBackupPrivilege', 'SeRestorePrivilege'];
 
 // `whoami /priv /fo csv /nh` -> { check, rows, tokenRowsSeen }. check === 'ok' only when whoami worked, at least one privilege row was read (every token has some,
-// so zero rows means the output was not understood) and each watched privilege is either "Disabled" or not listed (not held). Anything else, including a state in
-// another language, is NOT ok: the gate fails closed.
-export const evaluatePrivilegeRows = (whoamiOk, stdout) => {
+// so zero rows means the output was not understood) and each watched privilege is "Disabled" (or, unless requirePresent is set, not listed because it is not held). Anything else, including a state in
+// another language and a row of a watched privilege that cannot be read, is NOT ok: the gate fails closed.
+export const evaluatePrivilegeRows = (whoamiOk, stdout, requirePresent = false) => {
   if (!whoamiOk) return { check: 'whoami /priv failed: the privilege state cannot be established', rows: [], tokenRowsSeen: 0 };
   const all = [];
+  const malformed = [];
   for (const line of String(stdout).split(/\r?\n/)) {
     const m = /^"(Se\w+Privilege)","[^"]*","([^"]*)"\s*$/.exec(line);
     if (m) all.push({ name: m[1], state: m[2] });
+    // A line that names a watched privilege but is not a well-formed row must not be skipped: skipping it would read as "not held", which passes.
+    else for (const name of WATCHED) if (line.includes(name)) malformed.push(name);
   }
   if (all.length === 0) return { check: 'no privilege rows could be read from whoami /priv: the privilege state cannot be established', rows: [], tokenRowsSeen: 0 };
   const rows = all.filter((r) => WATCHED.includes(r.name));
   const problems = [];
+  for (const name of new Set(malformed)) problems.push(`${name} has a row that cannot be read (malformed whoami /priv output)`);
+  // requirePresent: a watched privilege that is not listed at all is not accepted either (the caller wants proof that it was held AND is now disabled).
+  if (requirePresent) for (const name of WATCHED) if (!rows.some((r) => r.name === name)) problems.push(`${name} is not present in the token (it must be present and disabled)`);
   for (const r of rows) {
     if (/^enabled$/i.test(r.state)) problems.push(`${r.name} is ENABLED`);
     else if (!/^disabled$/i.test(r.state)) problems.push(`${r.name} has the unrecognized state "${r.state}"`);
   }
   return { check: problems.length === 0 ? 'ok' : problems.join('; '), rows, tokenRowsSeen: all.length };
+};
+
+// Asks Windows for THIS process's privileges (whoami.exe is a child of this process, so it reports a copy of this token) and judges them with evaluatePrivilegeRows.
+export const readPrivilegeGate = (requirePresent = false) => {
+  const whoami = path.join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', 'whoami.exe');
+  const r = spawnSync(whoami, ['/priv', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+  return evaluatePrivilegeRows(!r.error && r.status === 0, r.stdout ?? '', requirePresent);
 };
 
 const failure = (e) => ({ outcome: 'FAILED', code: e && e.code, errno: e && e.errno, syscall: e && e.syscall });
@@ -56,9 +69,7 @@ export const main = () => {
     report.privilegeCheck = 'not Windows: the privilege state cannot be established';
     return emit(6);
   }
-  const whoami = path.join(process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', 'System32', 'whoami.exe');
-  const r = spawnSync(whoami, ['/priv', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
-  const gate = evaluatePrivilegeRows(!r.error && r.status === 0, r.stdout ?? '');
+  const gate = readPrivilegeGate();
   report.tokenRowsSeen = gate.tokenRowsSeen;
   report.privileges = gate.rows;
   report.privilegeCheck = gate.check;

@@ -1,0 +1,22 @@
+# ==========================================
+# GuardStack AI - Code Ownership
+# ==========================================
+
+# Repository-wide ownership
+* @Ayush8092
+
+# GitHub Actions and repository security
+/.github/ @Ayush8092
+/.github/workflows/ @Ayush8092
+
+# Code ownership policy
+/.github/CODEOWNERS @Ayush8092
+
+# Dependency and package configuration
+/package.json @Ayush8092
+/package-lock.json @Ayush8092
+/.npmrc @Ayush8092
+
+# Core security and validation
+/src/core/security/ @Ayush8092
+/src/core/validation/ @Ayush8092

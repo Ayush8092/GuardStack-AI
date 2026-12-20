@@ -84,6 +84,61 @@ jobs:
       - name: Install project dependencies
         run: npm ci --include=dev
 
+
+      - name: Diagnose npm OIDC configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== Runtime versions ==="
+          node --version
+          npm --version
+
+          echo "=== GitHub workflow identity ==="
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Repository ID: $GITHUB_REPOSITORY_ID"
+          echo "Workflow name: $GITHUB_WORKFLOW"
+          echo "Workflow file reference: $GITHUB_WORKFLOW_REF"
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Ref: $GITHUB_REF"
+
+          echo "=== npm configuration ==="
+          echo "Registry: $(npm config get registry)"
+          echo "User config: $(npm config get userconfig)"
+          echo "Global config: $(npm config get globalconfig)"
+
+          echo "=== Authentication environment presence ==="
+          for name in \
+            ACTIONS_ID_TOKEN_REQUEST_URL \
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            NODE_AUTH_TOKEN \
+            NPM_CONFIG_USERCONFIG \
+            NPM_CONFIG_REGISTRY
+          do
+            if printenv "$name" >/dev/null 2>&1; then
+              echo "$name: PRESENT"
+            else
+              echo "$name: ABSENT"
+            fi
+          done
+
+          echo "=== npm authentication configuration detection ==="
+          for file in \
+            "$(npm config get userconfig)" \
+            "$(npm config get globalconfig)" \
+            .npmrc
+          do
+            if [ -f "$file" ]; then
+              if grep -Eqi '(^|[/:])_authToken[[:space:]]*=[[:space:]]*$' "$file"; then
+                echo "$file: EMPTY authToken detected"
+              elif grep -Eqi '(^|[/:])(_authToken|_auth|username|_password)[[:space:]]*=' "$file"; then
+                echo "$file: authentication directive detected (value hidden)"
+              else
+                echo "$file: no authentication directive detected"
+              fi
+            fi
+          done
+
       - name: Publish to npm
         run: npm publish --provenance --access public
         env:

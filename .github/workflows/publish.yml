@@ -71,6 +71,11 @@ jobs:
       - name: Install npm CLI with OIDC support
         run: npm install --global npm@11.13.0
 
+      - name: Remove empty npm auth configuration for OIDC
+        run: |
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          sed -i '/_authToken/d' "$npmrc"
+
       - name: Verify tag matches package version
         run: |
           set -euo pipefail
@@ -81,8 +86,5 @@ jobs:
             exit 1
           fi
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Publish package with provenance
+      - name: Publish to npm
         run: npm publish --provenance --access public
